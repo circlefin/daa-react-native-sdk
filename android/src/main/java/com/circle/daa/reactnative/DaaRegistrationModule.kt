@@ -16,7 +16,6 @@
 
 package com.circle.daa.reactnative
 
-import com.circle.daa.sdk.DaaPrepareReceiptSignature
 import com.circle.daa.sdk.DaaRegistrationAuthorizationSigningInput
 import com.circle.daa.sdk.DaaRegistrationFlowKey
 import com.circle.daa.sdk.DaaSecureRandom
@@ -28,8 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 // Thin Expo bridge to the native registration primitives. THIS IS NOT
 // DaaSecureKey. Verifier bytes come from DaaSecureRandom; the ephemeral
 // flow key is DaaRegistrationFlowKey, cached here so the private key never
-// crosses into JavaScript; the Prepare receipt signature is checked by
-// DaaPrepareReceiptSignature.
+// crosses into JavaScript.
 
 class DaaRegistrationModule : Module() {
     private val flowKeys = ConcurrentHashMap<String, DaaRegistrationFlowKey>()
@@ -92,21 +90,6 @@ class DaaRegistrationModule : Module() {
                             ),
                         )
                     unpaddedBase64Url(signature)
-                }
-            }
-
-            // Verify-only, against a key JS pinned from the SDK's own trust
-            // anchor — never a key from the token. DaaPrepareReceiptSignature
-            // (daa-android-sdk) does the check with java.security: a signature
-            // problem is `false`, and a key that is not a P-256 point throws
-            // and maps to CONTRACT_VIOLATION.
-            AsyncFunction("verifyPrepareReceiptSignature") { publicKeyX963Base64Url: String, signingInputBase64Url: String, signatureBase64Url: String ->
-                runRegistration {
-                    DaaPrepareReceiptSignature.verify(
-                        decodeUnpaddedBase64Url(publicKeyX963Base64Url),
-                        decodeUnpaddedBase64Url(signingInputBase64Url),
-                        decodeUnpaddedBase64Url(signatureBase64Url),
-                    )
                 }
             }
         }

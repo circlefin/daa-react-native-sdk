@@ -76,21 +76,26 @@ android {
 
 dependencies {
     // Pin the native SDK so dependency resolution is reproducible and updates
-    // are deliberate. 0.6.0 provides the APIs and behaviour this module relies
-    // on: it sets all of the BiometricPrompt text itself from the validated
-    // operation, so signDeviceAuthorization and
+    // are deliberate. 0.8.0 provides the APIs and behaviour this module relies
+    // on: it has resolveExisting() and acknowledgeRegistration(authKeyId,
+    // ownerBindingId), which NativeSecureKeyStore.resolveExisting and the
+    // acknowledgement call through DaaSecureKeyModule.kt; it sets all of the
+    // BiometricPrompt text itself from the validated operation, so signDeviceAuthorization and
     // signRegistrationDeviceAuthorization take the FragmentActivity directly
     // and DaaSecureKeyModule.kt passes no prompt text; its registration signer
-    // accepts the minimal device-proof claim set this package sends; it has
+    // accepts the minimal device-proof claim set this package sends and allows
+    // `register_device_key` version 3 on `/v1/accounts/auth/keys` (first
+    // released in 0.8.0; 0.7.0 and earlier refuse to sign Device Registration
+    // Complete); it has
     // the native SCA ceremony (DaaScaApproveContract / DaaScaEnrollContract)
     // with strict callback parsing, which DaaScaModule.kt bridges, and runs a
     // custom-scheme enrollment redirect only in an Auth Tab (with no allowed
     // Auth Tab browser the ceremony fails Unsupported(InsecureRedirect)); and
-    // it has DaaPrepareReceiptSignature, DaaSecureRandom, and
-    // DaaRegistrationFlowKey, which DaaRegistrationModule.kt calls. The SCA
+    // it has DaaSecureRandom and DaaRegistrationFlowKey, which
+    // DaaRegistrationModule.kt calls. The SCA
     // ceremony requires compileSdk 36 and AGP 8.9.1+ of every consumer
     // (androidx.browser 1.9.0), hence the 36 defaults above.
-    api("com.circle.daa:daa-android-sdk:0.6.0")
+    api("com.circle.daa:daa-android-sdk:0.8.0")
     // This module calls runBlocking. daa-android-sdk scopes coroutines as
     // implementation, so it is not on this compile classpath transitively.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
