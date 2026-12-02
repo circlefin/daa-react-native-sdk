@@ -64,12 +64,61 @@ public class DaaSecureKeyModule: Module, @unchecked Sendable {
       }
     }
 
-    // Reached from OwnerAuthKey.acknowledgeRegistration() via the TS bridge.
-    // This is the only registration-ack entry point; do not add a parallel one.
-    AsyncFunction("acknowledgeRegistration") { (appId: String, environment: String) async throws in
+    // Reached from OwnerAuthKey.acknowledgeRegistration(registration) via the
+    // TS bridge. This is the only registration-ack entry point; do not add a
+    // parallel one. Native always upserts the identifiers into the durable
+    // registration record, so a re-registration that assigned new ones
+    // replaces the old ones. The deprecated no-identifier variant is not
+    // reached: it records nothing resolveExisting could return.
+    AsyncFunction("acknowledgeRegistration") { (
+      appId: String,
+      environment: String,
+      authKeyId: String,
+      ownerBindingId: String
+    ) async throws in
       do {
         let key = try await cache.secureKey(appId: appId, environment: environment)
-        try await key.acknowledgeRegistration()
+        try await key.acknowledgeRegistration(
+          authKeyId: authKeyId,
+          ownerBindingId: ownerBindingId
+        )
+      } catch {
+        throw mappedSecureKeyException(error)
+      }
+    }
+
+    // Read-only lookup: never mints a key and never shows a
+    // LocalAuthentication prompt. Returns the registration record, or nil
+    // (JS null) when there is no key or it has no recorded identifiers.
+    AsyncFunction("resolveExisting") { (appId: String, environment: String) async throws -> [String: String]? in
+      do {
+        // existingSecureKey, not secureKey: this lookup must not mint an
+        // installation ID, or replace a malformed one, on its way to "no key".
+        guard let key = try await cache.existingSecureKey(appId: appId, environment: environment),
+              let registered = try await key.resolveExisting()
+        else {
+          return nil
+        }
+        return [
+          "authKeyId": registered.authKeyId,
+          "ownerBindingId": registered.ownerBindingId,
+        ]
+      } catch {
+        throw mappedSecureKeyException(error)
+      }
+    }
+
+    // Explicit, user-initiated local delete of the key and its metadata. Local
+    // only: it does not revoke the key with Circle. Idempotent.
+    AsyncFunction("forgetLocalKey") { (appId: String, environment: String) async throws in
+      do {
+        // existingSecureKey, not secureKey: a delete must not mint an
+        // installation ID. With none, no key can exist, so there is nothing
+        // to delete.
+        guard let key = try await cache.existingSecureKey(appId: appId, environment: environment) else {
+          return
+        }
+        try await key.forgetLocalKey()
       } catch {
         throw mappedSecureKeyException(error)
       }
@@ -91,6 +140,68 @@ public class DaaSecureKeyModule: Module, @unchecked Sendable {
         let key = try await cache.secureKey(appId: appId, environment: environment)
         let signature = try await key.signDeviceAuthorization(signingInput: signingInput)
         return unpaddedBase64URL(signature)
+      } catch {
+        throw mappedSecureKeyException(error)
+      }
+    }
+
+    // Typed native device approval — signDeviceAuthorization with the
+    // approve_device initializer of DaaDeviceAuthorizationSigningInput, which
+    // checks that the approval body is the one the signing input commits to,
+    // that the code secret opens its codeSeal, and that enteredCode is the
+    // code they produce, all before the Face ID / Touch ID prompt. A wrong
+    // code throws matchingCodeMismatch (MATCHING_CODE_MISMATCH). The prompt
+    // shows the code; nothing here sets its text.
+    AsyncFunction("signDeviceApproval") { (
+      appId: String,
+      environment: String,
+      signingInputBase64Url: String,
+      requestBodyBase64Url: String,
+      codeSecretBase64Url: String,
+      enteredCode: String
+    ) async throws -> String in
+      do {
+        let signingInput = try DaaDeviceAuthorizationSigningInput(
+          exactBytes: try decodeUnpaddedBase64URL(signingInputBase64Url),
+          approvalRequestBody: try decodeUnpaddedBase64URL(requestBodyBase64Url),
+          codeSecret: try decodeUnpaddedBase64URL(codeSecretBase64Url),
+          enteredCode: enteredCode
+        )
+        let key = try await cache.secureKey(appId: appId, environment: environment)
+        let signature = try await key.signDeviceAuthorization(signingInput: signingInput)
+        return unpaddedBase64URL(signature)
+      } catch {
+        throw mappedSecureKeyException(error)
+      }
+    }
+
+    // The key's add-a-device code secret, kept in the Keychain across
+    // restarts. Never prompts. Only the unsent-secret half of DaaSdk's API is
+    // bridged: once the TS side sends a secret it deletes it here, and keeps
+    // the sent copy in process memory only.
+    AsyncFunction("codeSecret") { (appId: String, environment: String) async throws -> String in
+      do {
+        let key = try await cache.secureKey(appId: appId, environment: environment)
+        return unpaddedBase64URL(try await key.codeSecret())
+      } catch {
+        throw mappedSecureKeyException(error)
+      }
+    }
+
+    // Deletes the stored code secret only when it equals these bytes.
+    AsyncFunction("deleteCodeSecret") { (
+      appId: String,
+      environment: String,
+      secretBase64Url: String
+    ) async throws in
+      do {
+        let secret = try decodeUnpaddedBase64URL(secretBase64Url)
+        // existingSecureKey, not secureKey: a delete must not mint an
+        // installation ID. With none, no key or secret can exist.
+        guard let key = try await cache.existingSecureKey(appId: appId, environment: environment) else {
+          return
+        }
+        try await key.deleteCodeSecret(secret)
       } catch {
         throw mappedSecureKeyException(error)
       }
@@ -129,6 +240,19 @@ private actor SecureKeyCache {
   private var installationID: UUID?
 
   func secureKey(appId: String, environment raw: String) throws -> DaaSecureKey {
+    guard let key = try resolveKey(appId: appId, environment: raw, mintInstallationID: true) else {
+      throw ContractViolationException()
+    }
+    return key
+  }
+
+  // For resolveExisting: like secureKey, but never mints or replaces the
+  // installation ID. nil when this install has none yet, so no key can exist.
+  func existingSecureKey(appId: String, environment raw: String) throws -> DaaSecureKey? {
+    try resolveKey(appId: appId, environment: raw, mintInstallationID: false)
+  }
+
+  private func resolveKey(appId: String, environment raw: String, mintInstallationID: Bool) throws -> DaaSecureKey? {
     guard let environment = DaaEnvironment(rawValue: raw) else {
       throw ContractViolationException()
     }
@@ -136,10 +260,14 @@ private actor SecureKeyCache {
     if let existing = keys[alias] {
       return existing
     }
+    let installationID: UUID? = try mintInstallationID ? installationUUID() : existingInstallationUUID()
+    guard let installationID else {
+      return nil
+    }
     let identity = try DaaAuthKeyIdentity(
       appID: appId,
       environment: environment,
-      installationID: try installationUUID()
+      installationID: installationID
     )
     let key = DaaSecureKey(identity: identity)
     keys[alias] = key
@@ -157,6 +285,22 @@ private actor SecureKeyCache {
       throw ContractViolationException()
     }
     installationID = id
+    return id
+  }
+
+  private func existingInstallationUUID() throws -> UUID? {
+    if let installationID {
+      return installationID
+    }
+    let id: UUID?
+    do {
+      id = try InstallationIdentityStore.live().loadExisting()
+    } catch {
+      throw ContractViolationException()
+    }
+    if let id {
+      installationID = id
+    }
     return id
   }
 }

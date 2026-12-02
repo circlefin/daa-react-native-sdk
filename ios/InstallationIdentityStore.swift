@@ -35,6 +35,7 @@ import Foundation
 enum InstallationIdentityStoreError: Error, Equatable {
   case applicationSupportUnavailable
   case unreadable
+  case malformed
   case unwritable
 }
 
@@ -73,21 +74,56 @@ struct InstallationIdentityStore {
     return id
   }
 
-  private func read(_ file: URL) throws -> UUID? {
-    guard FileManager.default.fileExists(atPath: file.path) else {
-      return nil
-    }
+  /// Read-only lookup for `resolveExisting`: never mints and never deletes.
+  /// `nil` only when the file does not exist (no key can exist under an
+  /// installation ID that was never minted). An unreadable or malformed file
+  /// throws and is left in place, so `resolveExisting` reports an error rather than
+  /// "no key"; `loadOrCreate`'s delete-and-remint stays on the create path.
+  func loadExisting() throws -> UUID? {
+    Self.lock.lock()
+    defer { Self.lock.unlock() }
+
+    let file = directory.appendingPathComponent(Self.fileName, isDirectory: false)
+    // Read directly instead of checking fileExists first: fileExists also
+    // returns false when the path cannot be inspected (for example a
+    // directory without search permission), which would report "no key"
+    // for an ID that exists.
     let data: Data
     do {
       data = try Data(contentsOf: file)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return nil
+    } catch {
+      throw InstallationIdentityStoreError.unreadable
+    }
+    guard let id = Self.parse(data) else {
+      throw InstallationIdentityStoreError.malformed
+    }
+    return id
+  }
+
+  private func contents(of file: URL) throws -> Data {
+    do {
+      return try Data(contentsOf: file)
     } catch {
       // Present but unreadable (for example before the first unlock after
       // boot): fail and let the next call retry. Never remint over it.
       throw InstallationIdentityStoreError.unreadable
     }
-    guard let string = String(data: data, encoding: .utf8),
-          let id = UUID(uuidString: string.trimmingCharacters(in: .whitespacesAndNewlines))
-    else {
+  }
+
+  private static func parse(_ data: Data) -> UUID? {
+    guard let string = String(data: data, encoding: .utf8) else {
+      return nil
+    }
+    return UUID(uuidString: string.trimmingCharacters(in: .whitespacesAndNewlines))
+  }
+
+  private func read(_ file: URL) throws -> UUID? {
+    guard FileManager.default.fileExists(atPath: file.path) else {
+      return nil
+    }
+    guard let id = Self.parse(try contents(of: file)) else {
       // Malformed file: delete and remint. The previous Enclave key is not
       // deleted and is not revoked at Circle. This keeps resolveOrCreate
       // usable; it is not equivalent to an uninstall.

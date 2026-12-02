@@ -104,6 +104,68 @@ test("an unreadable file throws and is left in place") {
   check(FileManager.default.fileExists(atPath: fileURL(directory).path), "not removed")
 }
 
+test("loadExisting on a new install returns nil and writes nothing") {
+  let directory = freshDirectory()
+  let id = try InstallationIdentityStore(directory: directory).loadExisting()
+  check(id == nil, "no installation ID yet")
+  check(!FileManager.default.fileExists(atPath: fileURL(directory).path), "nothing minted")
+}
+
+test("loadExisting returns the UUID loadOrCreate persisted") {
+  let directory = freshDirectory()
+  let minted = try InstallationIdentityStore(directory: directory).loadOrCreate()
+  let read = try InstallationIdentityStore(directory: directory).loadExisting()
+  check(read == minted, "same UUID")
+}
+
+test("loadExisting throws on a malformed file and leaves it in place") {
+  let directory = freshDirectory()
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  try Data("not-a-uuid".utf8).write(to: fileURL(directory))
+  var thrown: Error?
+  do {
+    _ = try InstallationIdentityStore(directory: directory).loadExisting()
+  } catch {
+    thrown = error
+  }
+  check((thrown as? InstallationIdentityStoreError) == .malformed, "throws malformed")
+  check(contents(directory) == "not-a-uuid", "file not deleted or rewritten")
+}
+
+test("loadExisting throws on an unreadable file and leaves it in place") {
+  let directory = freshDirectory()
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  try FileManager.default.createDirectory(at: fileURL(directory), withIntermediateDirectories: true)
+  var thrown: Error?
+  do {
+    _ = try InstallationIdentityStore(directory: directory).loadExisting()
+  } catch {
+    thrown = error
+  }
+  check((thrown as? InstallationIdentityStoreError) == .unreadable, "throws unreadable")
+  check(FileManager.default.fileExists(atPath: fileURL(directory).path), "not removed")
+}
+
+test("loadExisting throws when the directory cannot be searched, not nil") {
+  let directory = freshDirectory()
+  let minted = try InstallationIdentityStore(directory: directory).loadOrCreate()
+  // Without search permission fileExists reports false for a file that exists.
+  try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: directory.path)
+  defer {
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+  }
+  var thrown: Error?
+  do {
+    _ = try InstallationIdentityStore(directory: directory).loadExisting()
+  } catch {
+    thrown = error
+  }
+  check((thrown as? InstallationIdentityStoreError) == .unreadable, "throws unreadable")
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+  let read = try InstallationIdentityStore(directory: directory).loadExisting()
+  check(read == minted, "ID untouched")
+}
+
 test("concurrent first runs agree on one UUID") {
   let directory = freshDirectory()
   let resultsLock = NSLock()
