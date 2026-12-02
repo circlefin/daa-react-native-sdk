@@ -1,6 +1,6 @@
 {
   "name": "@circle-fin/daa-react-native-sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "React Native SDK for Digital Asset Accounts (DAA) — attested authentication and self-custody DAA API access",
   "main": "build/index.js",
   "source": "src/index.ts",
