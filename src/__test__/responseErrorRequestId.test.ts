@@ -16,11 +16,9 @@
  * limitations under the License.
  */
 
-import { AuthClient } from '../api/AuthClient'
 import { toBase64Url } from '../crypto/base64url'
 import type { DaaSdkError } from '../errors'
 import type { DaaHttpResponse } from '../transport/DaaTransport'
-import { generateReceiptSigningKey, trustAnchorFor } from './prepareReceiptSigning'
 import {
   ALL_CALLS,
   bytes,
@@ -30,7 +28,6 @@ import {
   LOGIN_CALLS,
   REGISTRATION_HANDLE,
   REQUEST_ID,
-  ScriptedTransport,
   serviceError,
   SIGNED_CALLS,
   type ScriptedCall,
@@ -152,53 +149,11 @@ describe.each(ROWS)('%s, %s', (_name, _label, call, errorCase) => {
 })
 
 /**
- * Checks that run on a decoded success response: the Prepare receipt and the
- * Owner grant's flow-key binding. The failure is in that response, so it names
- * that response's request id too.
+ * The check that runs on a decoded success response: the Owner grant's
+ * flow-key binding. The failure is in that response, so it names that
+ * response's request id too.
  */
 describe('a check on a decoded response', () => {
-  const PREPARED = {
-    loginRequestId: '3f1a2b4c-5d6e-4f70-8192-a3b4c5d6e7f8',
-    oidcNonce: 'n'.repeat(48),
-    oidcState: 's'.repeat(48),
-    expiresAt: EXPIRES_AT,
-  }
-
-  function prepared(receipt: unknown, headers: Readonly<Record<string, string>>): DaaHttpResponse {
-    return {
-      status: 201,
-      headers,
-      bodyBytes: bytes(JSON.stringify({ data: { ...PREPARED, prepareReceiptJws: receipt } })),
-    }
-  }
-
-  async function prepareWithAnchor(response: DaaHttpResponse) {
-    const transport = new ScriptedTransport([], () => response)
-    const auth = new AuthClient({
-      transport,
-      environment: 'sandbox',
-      prepareReceiptTrustAnchor: trustAnchorFor([await generateReceiptSigningKey()]),
-    })
-    return daaErrorOf(auth.prepareSocialLogin({ provider: 'GOOGLE' }))
-  }
-
-  it.each([
-    ['a missing receipt', null],
-    ['a malformed receipt', 'not-a-jws'],
-  ])('names the request id when the Prepare response carries %s', async (_label, receipt) => {
-    const err = await prepareWithAnchor(prepared(receipt, { 'X-Request-Id': REQUEST_ID }))
-
-    expect(err.detail).toEqual({ kind: 'prepare_receipt_invalid' })
-    expect(err.message.endsWith(` (requestId=${REQUEST_ID})`)).toBe(true)
-  })
-
-  it('adds no request id to a rejected receipt when the response has none', async () => {
-    const err = await prepareWithAnchor(prepared(null, {}))
-
-    expect(err.detail).toEqual({ kind: 'prepare_receipt_invalid' })
-    expect(err.message).not.toMatch(/requestId=/)
-  })
-
   it.each([
     ['with', { 'X-Request-Id': REQUEST_ID }],
     ['without', {}],

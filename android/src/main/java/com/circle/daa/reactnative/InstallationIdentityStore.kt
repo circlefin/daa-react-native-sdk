@@ -17,7 +17,11 @@
 package com.circle.daa.reactnative
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 // Durable per-install UUID for DaaAuthKeyIdentity.installationId.
@@ -27,6 +31,20 @@ import java.util.UUID
 
 internal object InstallationIdentityStore {
     private const val FILE_NAME = "daa-installation-id"
+
+    // UUID.fromString accepts shortened groups ("1-1-1-1-1"), so a corrupt
+    // file could parse as a different installation ID. Only the full
+    // 8-4-4-4-12 form this store writes is accepted.
+    private val CANONICAL_UUID =
+        Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    private fun parseCanonical(text: String): UUID? {
+        val trimmed = text.trim()
+        if (!CANONICAL_UUID.matches(trimmed)) {
+            return null
+        }
+        return runCatching { UUID.fromString(trimmed) }.getOrNull()
+    }
     private val lock = Any()
 
     fun loadOrCreate(context: Context): UUID {
@@ -54,6 +72,37 @@ internal object InstallationIdentityStore {
         }
     }
 
+    // Read-only lookup for resolveExisting: never mints and never deletes.
+    // null only when the file does not exist (no key can exist under an
+    // installation ID that was never minted). An unreadable or malformed
+    // file throws and is left in place, so resolveExisting reports an error rather
+    // than "no key"; loadOrCreate's delete-and-remint stays on the create path.
+    fun loadExisting(context: Context): UUID? {
+        synchronized(lock) {
+            val file = File(context.noBackupFilesDir, FILE_NAME)
+            // Not file.exists(): it also returns false when the path cannot be
+            // inspected (for example a directory without search permission),
+            // which would report "no key" for an ID that exists. stat gives
+            // the errno, and only ENOENT means absent.
+            try {
+                Os.stat(file.path)
+            } catch (error: ErrnoException) {
+                if (error.errno == OsConstants.ENOENT) {
+                    return null
+                }
+                throw ContractViolationException("Installation identity is unreadable")
+            }
+            val text =
+                try {
+                    file.readText()
+                } catch (error: IOException) {
+                    throw ContractViolationException("Installation identity is unreadable")
+                }
+            return parseCanonical(text)
+                ?: throw ContractViolationException("Installation identity is malformed")
+        }
+    }
+
     // Truncated or garbage files are wiped so the next mint is a new UUID.
     // That does NOT uninstall: the previous Keystore key remains under the
     // old alias, still registered with Circle if enrollment happened, never
@@ -63,7 +112,7 @@ internal object InstallationIdentityStore {
         if (!file.exists()) {
             return null
         }
-        val parsed = runCatching { UUID.fromString(file.readText().trim()) }.getOrNull()
+        val parsed = parseCanonical(file.readText())
         if (parsed == null) {
             file.delete()
             return null

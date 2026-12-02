@@ -21,29 +21,17 @@ import {
   registrationCodeChallengeS256,
 } from '../auth/registrationCodeVerifier'
 import {
-  checkPrepareReceipt,
-  pinnedPrepareReceiptTrustAnchor,
-  type PrepareReceiptTrustAnchor,
-} from '../auth/prepareReceipt'
-import {
   defaultRegistrationFlowKeyProvider,
   releaseQuietly,
   type RegistrationFlowKeyProvider,
 } from '../auth/RegistrationFlowKey'
-import type { DaaEnvironment } from '../config'
-import { fromBase64Url } from '../crypto/base64url'
-import { p256JwkThumbprint } from '../crypto/jwkThumbprint'
 import { randomUuidV4 } from '../crypto/random'
 import { serializeBody } from '../crypto/serialization'
-import { contractViolation, isDaaError, withRequestId } from '../errors'
+import { contractViolation } from '../errors'
 import { PreparedSocialLogin } from '../models/PreparedSocialLogin'
-import {
-  createOwnerAuthKeyResolver,
-  type AppAuthKeyResolver,
-} from '../securekey/ownerAuthKeyResolver'
+import { createAppOwnerKeys, type AppOwnerKeys } from '../securekey/ownerAuthKeyResolver'
 import type { AppKeyIdentity, OwnerAuthKey, SecureKeyStore } from '../securekey/SecureKey'
 import type { DaaTransport } from '../transport/DaaTransport'
-import { headerValueIgnoringCase } from '../transport/headers'
 import { toSocialLoginRequest } from '../wire/socialLoginRequestPayload'
 import { loginStepFailure } from './loginFailure'
 import { decodeResourceResponse } from './resourceRequest'
@@ -86,8 +74,7 @@ const CODE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/
  *
  * Prepare does not touch an AuthKey. AuthKey selection happens only after
  * the Social Session response, via the injected store (tests) or the native
- * store (production). Prepare does check the DAA-signed Prepare receipt, before
- * it returns anything to the application — see `prepareSocialLogin`.
+ * store (production).
  *
  * Not constructible by a consumer: exported from `index.ts` as a type only, and
  * the `#transport` field makes the type nominal.
@@ -95,9 +82,8 @@ const CODE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/
 export class AuthClient {
   readonly #transport: DaaTransport
   readonly #registrationFlowKeys: RegistrationFlowKeyProvider
-  readonly #authKeys: AppAuthKeyResolver
-  readonly #environment: DaaEnvironment | null
-  readonly #prepareReceiptTrustAnchor: PrepareReceiptTrustAnchor | null
+  readonly #ownerKeys: AppOwnerKeys
+  readonly #addDeviceApproval: boolean
 
   /** @internal Constructed only through `DaaClient`. */
   constructor(args: {
@@ -123,37 +109,21 @@ export class AuthClient {
      */
     identity?: AppKeyIdentity
     /**
-     * The resolver `DaaClient` shares between login and `forUser`, so both reach
-     * one store and one in-flight `resolveOrCreate` map for this identity.
-     * Unset, this client builds its own from `identity`/`secureKeys` — which is
-     * what a test constructing `AuthClient` directly wants, since it has no
-     * second holder to share with.
+     * The key operations `DaaClient` shares between login, `forUser` and
+     * `restore`, so all reach one store and one in-flight `resolveOrCreate` map
+     * for this identity. Unset, this client builds its own from
+     * `identity`/`secureKeys` — which is what a test constructing `AuthClient`
+     * directly wants, since it has no second holder to share with.
      */
-    authKeys?: AppAuthKeyResolver
-    /**
-     * The configured environment: selects the pinned Prepare-receipt trust
-     * anchor and is the value the receipt's `environment` claim must name.
-     * Falls back to `identity.environment`.
-     */
-    environment?: DaaEnvironment
-    /**
-     * Test-only override of the pinned receipt trust anchor. Not reachable from
-     * `DaaSdkConfiguration`: a consumer cannot choose the key that vouches for
-     * its own relay's responses.
-     */
-    prepareReceiptTrustAnchor?: PrepareReceiptTrustAnchor | null
+    ownerKeys?: AppOwnerKeys
+    /** `DaaSdkConfiguration.addDeviceApproval`; off when unset. */
+    addDeviceApproval?: boolean
   }) {
     this.#transport = args.transport
     this.#registrationFlowKeys = args.registrationFlowKeys ?? defaultRegistrationFlowKeyProvider()
-    this.#authKeys =
-      args.authKeys ?? createOwnerAuthKeyResolver(args.identity ?? null, args.secureKeys ?? null)
-    this.#environment = args.environment ?? args.identity?.environment ?? null
-    this.#prepareReceiptTrustAnchor =
-      args.prepareReceiptTrustAnchor !== undefined
-        ? args.prepareReceiptTrustAnchor
-        : this.#environment === null
-          ? null
-          : pinnedPrepareReceiptTrustAnchor(this.#environment)
+    this.#ownerKeys =
+      args.ownerKeys ?? createAppOwnerKeys(args.identity ?? null, args.secureKeys ?? null)
+    this.#addDeviceApproval = args.addDeviceApproval ?? false
     Object.freeze(this)
   }
 
@@ -166,25 +136,13 @@ export class AuthClient {
    * bytes. Durable persistence across a restart is not implemented — see
    * `models/PreparedSocialLogin.ts`.
    *
-   * The Prepare receipt is checked before this resolves, so an application
-   * never holds a nonce from a response that failed that check. With no trust
-   * anchor pinned for the environment — every environment in this release —
-   * the SDK does no receipt work: a receipt the service sends is ignored, login
-   * proceeds as if none arrived, and `prepareReceiptJws` is null. With an
-   * anchor pinned, the receipt is required and must verify. See
-   * `checkPrepareReceipt` in
-   * `auth/prepareReceipt.ts`.
-   *
-   * @throws DaaError with `detail.kind === 'prepare_receipt_invalid'` when an
-   *   anchor is pinned and the receipt is missing, malformed, fails its
-   *   signature or claim checks, has expired, or the platform verifier is
-   *   missing or fails; `contract_violation` for a rejected provider, unusable
-   *   local key material, a missing native DaaRegistration module, or a
-   *   response the SDK cannot read;
-   *   `login_request_expired` for `410`; `idempotency_conflict` for a `409`
-   *   with `IDEMPOTENCY_KEY_REUSED` (`420034`); `contract_violation` with the
-   *   correlation id for `LOGIN_REQUEST_CONSUMED` (`420039`); and `api` for any
-   *   other status besides the documented `201`, including any other `409`.
+   * @throws DaaError with `detail.kind === 'contract_violation'` for a rejected
+   *   provider, unusable local key material, a missing native DaaRegistration
+   *   module, a response the SDK cannot read, and (with the correlation id)
+   *   `LOGIN_REQUEST_CONSUMED` (`420039`); `login_request_expired` for `410`;
+   *   `idempotency_conflict` for a `409` with `IDEMPOTENCY_KEY_REUSED`
+   *   (`420034`); and `api` for any other status besides the documented `201`,
+   *   including any other `409`.
    *   Whatever the consumer's transport throws is rethrown unchanged.
    */
   async prepareSocialLogin(input: { provider: string }): Promise<PreparedSocialLogin> {
@@ -247,41 +205,19 @@ export class AuthClient {
         expectedStatus: 201,
         decode: toSocialLoginRequest,
       })
-      const verifiedReceipt = await checkPrepareReceipt(
-        prepared.prepareReceiptJws,
-        this.#prepareReceiptTrustAnchor,
-        () => ({
-          loginRequestId: prepared.loginRequestId,
-          nonce: prepared.oidcNonce,
-          provider,
-          environment: this.#requireEnvironmentForReceipt(),
-          // The SDK's own values, generated before Prepare was sent: the two a
-          // relay substituting another attempt cannot make match.
-          registrationCodeChallenge,
-          registrationFlowKeyThumbprint: p256JwkThumbprint(
-            fromBase64Url(registrationFlowPublicKey),
-          ),
-        }),
-      ).catch((err: unknown) => {
-        // A rejected receipt came from this response, so it names the
-        // response's request id. A `contract_violation` from the check is this
-        // SDK's own configuration fault and is left as it is.
-        throw isDaaError(err) && err.detail.kind === 'prepare_receipt_invalid'
-          ? withRequestId(err, headerValueIgnoringCase(response.headers, 'X-Request-Id'))
-          : err
-      })
       return new PreparedSocialLogin({
         loginRequestId: prepared.loginRequestId,
         oidcNonce: prepared.oidcNonce,
         oidcState: prepared.oidcState,
-        // Only a receipt that verified; an ignored one is not handed on.
-        prepareReceiptJws: verifiedReceipt === null ? null : verifiedReceipt.compactJws,
         expiresAt: prepared.expiresAt,
         registrationCodeVerifier,
         registrationFlowKey,
         idempotencyKey,
         transport: this.#transport,
         resolveAuthKey: (clientEntityId: string) => this.#resolveAuthKey(clientEntityId),
+        hasRegisteredAuthKey: (clientEntityId: string) =>
+          this.#hasRegisteredAuthKey(clientEntityId),
+        addDeviceApproval: this.#addDeviceApproval,
       })
     } catch (error) {
       // Keep the key on a successful PreparedSocialLogin — Complete still needs
@@ -311,18 +247,17 @@ export class AuthClient {
    * `DaaClient` owns, not through this client.
    */
   async #resolveAuthKey(clientEntityId: string): Promise<OwnerAuthKey> {
-    return this.#authKeys(clientEntityId)
+    return this.#ownerKeys.resolveOrCreate(clientEntityId)
   }
 
   /**
-   * Reached only when a receipt is being verified against an anchor. A missing
-   * environment is this SDK's own wiring fault, so it stays `contract_violation`.
+   * Whether this device holds an AuthKey Circle registered for
+   * `clientEntityId`. Read-only: it never creates a key and never prompts.
+   * Answers a boolean, not the key, for the same reason as
+   * {@link #resolveAuthKey}.
    */
-  #requireEnvironmentForReceipt(): DaaEnvironment {
-    if (this.#environment === null) {
-      throw contractViolation('verifying a Prepare receipt requires the configured environment')
-    }
-    return this.#environment
+  async #hasRegisteredAuthKey(clientEntityId: string): Promise<boolean> {
+    return (await this.#ownerKeys.resolveExisting(clientEntityId)) !== null
   }
 }
 

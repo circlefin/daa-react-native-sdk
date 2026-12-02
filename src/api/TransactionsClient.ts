@@ -37,6 +37,7 @@ const TRANSACTION_TYPES = Object.freeze([
   'fx',
   'fee',
   'credit',
+  'contract_execution',
   'other',
 ] as const)
 

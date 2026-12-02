@@ -159,6 +159,9 @@ export class WithdrawalsClient {
    *   sent — for a rejected or replayed authorization (including a key that is
    *   no longer active: DAA has no revoked-credential code, so this never
    *   throws `device_revoked`), and for a response the SDK cannot read;
+   *   `clock_skew` when DAA refused the authorization because the device clock
+   *   was more than 60 seconds off: correct the device time, then send the same
+   *   request again;
    *   `idempotency_conflict`, with the request's key, for a `409` with
    *   `IDEMPOTENCY_KEY_REUSED` (`420034`): reconcile the original withdrawal with
    *   the same key; do not mint a new key for it;

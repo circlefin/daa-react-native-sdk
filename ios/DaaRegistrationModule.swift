@@ -21,8 +21,7 @@ import Foundation
 // Thin Expo bridge to the native registration primitives. THIS IS NOT
 // DaaSecureKey. Verifier bytes come from DaaSecureRandom; the ephemeral
 // flow key is DaaRegistrationFlowKey, cached here so the private key never
-// crosses into JavaScript; the Prepare receipt signature is checked by
-// DaaPrepareReceiptSignature.
+// crosses into JavaScript.
 
 public class DaaRegistrationModule: Module {
   private let flowKeys = RegistrationFlowKeyCache()
@@ -76,23 +75,6 @@ public class DaaRegistrationModule: Module {
         let signingInput = try DaaRegistrationAuthorizationSigningInput(exactBytes: exactBytes)
         let signature = try flowKeys.signRegistrationAuthorization(id: id, signingInput: signingInput)
         return unpaddedBase64URL(signature)
-      } catch {
-        throw mappedRegistrationException(error)
-      }
-    }
-
-    // Verify-only, against a key JS pinned from the SDK's own trust anchor —
-    // never a key from the token. DaaPrepareReceiptSignature (daa-ios-sdk) does
-    // the check with CryptoKit: a signature problem is `false`, and a key that
-    // is not a P-256 point throws and maps to CONTRACT_VIOLATION.
-    AsyncFunction("verifyPrepareReceiptSignature") {
-      (publicKeyX963Base64Url: String, signingInputBase64Url: String, signatureBase64Url: String) throws -> Bool in
-      do {
-        return try DaaPrepareReceiptSignature.verify(
-          publicKeyX963: try decodeUnpaddedBase64URL(publicKeyX963Base64Url),
-          signingInput: try decodeUnpaddedBase64URL(signingInputBase64Url),
-          signature: try decodeUnpaddedBase64URL(signatureBase64Url)
-        )
       } catch {
         throw mappedRegistrationException(error)
       }

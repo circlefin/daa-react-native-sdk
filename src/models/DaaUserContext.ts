@@ -19,6 +19,7 @@
 import { isUuid } from '../validation/uuid'
 import { contractViolation } from '../errors'
 import type { OwnerAuthKey } from '../securekey/SecureKey'
+import type { PendingDeviceApproval } from './PendingDeviceApproval'
 
 /** RFC 7638 P-256 JWK thumbprints are 32-byte unpadded Base64URL digests. */
 const JWK_THUMBPRINT = /^[A-Za-z0-9_-]{43}$/
@@ -26,7 +27,8 @@ const JWK_THUMBPRINT = /^[A-Za-z0-9_-]{43}$/
 /**
  * Owner-bound local SDK context: `DaaUserContext`.
  *
- * Produced only by an `ACTIVE` Device Registration Complete. It is not a DAA
+ * Produced only by an `ACTIVE` Device Registration Complete, or by
+ * `DaaClient.restore` for a key such a Complete registered. It is not a DAA
  * bearer token or an application session. The `#` private field makes the type
  * nominal: an object literal cannot be typed or passed as one, so `forUser`
  * cannot be opened with a fabricated context. The constructor is also brand-
@@ -56,8 +58,21 @@ export type DeviceContext = Readonly<{
  * call it directly, with no import of this module at all. Requiring this
  * exact `Symbol` as the constructor's first argument closes that path —
  * `ctx.constructor` is reachable, but constructing anything with it throws
- * unless the caller already holds this token, and the only two places that do
- * are the decoder call sites below and in `../wire/deviceRegistrationResultPayload.ts`.
+ * unless the caller already holds this token. Three entry points use it:
+ *
+ * 1. the Device Registration Complete decoder in
+ *    `../wire/deviceRegistrationResultPayload.ts`;
+ * 2. {@link bindAuthKeyToContext} below, which re-mints that same context
+ *    paired with the AuthKey that authorized Complete;
+ * 3. {@link restoreDaaUserContext} below, used only by `DaaClient.restore`.
+ *
+ * The third is safe for the same reason as the first: it mints only from a
+ * `DeviceContext` the service returned to a registered-device authorization
+ * signed by the stored AuthKey (`get_device_context`), decoded by the same
+ * `toDeviceContext`, whose `authKeyId` `DaaClient.restore` has already checked
+ * equals the one stored with that key, and it binds the context to that key's
+ * thumbprint exactly as Complete does. The token stays inside this module: the
+ * restore path calls the factory rather than holding the token itself.
  *
  * Exported so those wire decoders can import it, but never re-exported from
  * `index.ts` — the package's `exports` map has no entry for this module's
@@ -144,6 +159,28 @@ export function bindAuthKeyToContext(
   )
 }
 
+/**
+ * Mint the `ACTIVE` context for a restored session.
+ *
+ * Reached only from `DaaClient.restore`, after the service answered a
+ * `get_device_context` request signed by the stored AuthKey and the returned
+ * `authKeyId` matched the stored one. Like {@link bindAuthKeyToContext}, the
+ * result is paired with that AuthKey's thumbprint, so `forUser` re-checks on
+ * every signed operation that it still resolves the same key. All the
+ * constructor's own invariants (UUID `clientEntityId`, `active` status, UUID
+ * `authKeyId`, well-formed thumbprint) apply unchanged.
+ *
+ * Kept here, rather than exporting {@link DECODER_TOKEN} to the restore path,
+ * so the brand never leaves the modules that decode or bind a context.
+ */
+export function restoreDaaUserContext(
+  clientEntityId: string,
+  deviceContext: DeviceContext,
+  authKeyThumbprint: string,
+): DaaUserContext {
+  return new DaaUserContext(DECODER_TOKEN, { clientEntityId, deviceContext }, authKeyThumbprint)
+}
+
 /** Fail closed when the local key no longer matches the key paired at Complete. */
 export async function assertAuthKeyMatchesContext(
   context: DaaUserContext,
@@ -163,8 +200,27 @@ export function isActiveDaaUserContext(value: unknown): value is DaaUserContext 
   return value instanceof DaaUserContext && value.isActive()
 }
 
+/**
+ * What Device Registration Complete returns: an ACTIVE context (a first device,
+ * or a key the account already holds); for a new device on an account that
+ * already has one, `PENDING_APPROVAL` with the matching code to show; for a
+ * device already approved from another device but still in the account's
+ * cool-down, `PENDING_ACTIVATION` with `readyAt` (no context: it can't sign
+ * until then; `DaaClient.restore` returns its context once it can); or the
+ * non-authorizing `RECOVERY_PENDING`, which `/v1/accounts/auth/keys` never
+ * returns and this SDK never produces. It stays in the type so a consumer's
+ * exhaustive `switch` keeps compiling.
+ */
 export type DeviceRegistrationResult =
   | Readonly<{ status: 'ACTIVE'; context: DaaUserContext }>
+  | Readonly<{ status: 'PENDING_APPROVAL'; pendingApproval: PendingDeviceApproval }>
+  | Readonly<{
+      status: 'PENDING_ACTIVATION'
+      /** The key's id: follow it with `DaaClient.watchDeviceStatus`. */
+      authKeyId: string
+      /** When the cool-down ends and the key may sign, as ISO-8601 text. */
+      readyAt: string
+    }>
   | Readonly<{
       status: 'RECOVERY_PENDING'
       recoveryReference: string

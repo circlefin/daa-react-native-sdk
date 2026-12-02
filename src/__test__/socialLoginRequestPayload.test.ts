@@ -16,22 +16,19 @@
  * limitations under the License.
  */
 
-import { checkPrepareReceipt } from '../auth/prepareReceipt'
 import { MalformedPayloadError } from '../wire/payload'
 import { toSocialLoginRequest } from '../wire/socialLoginRequestPayload'
 
-/** The `SocialLoginRequest` decoder: the contract's five required fields. */
+/** The `SocialLoginRequest` decoder: the contract's four fields. */
 
 const LOGIN_REQUEST_ID = '3f1a2b4c-5d6e-4f70-8192-a3b4c5d6e7f8'
 const NONCE = 'n'.repeat(32)
 const STATE = 's'.repeat(32)
-const RECEIPT = `eyJhbGciOiJFUzI1NiJ9.${'p'.repeat(64)}.c2ln`
 
 /**
  * A `201` body captured verbatim from the service for the SDK's own Prepare
- * request. Four fields, no `prepareReceiptJws`, and
- * `expiresAt` as a JSON number of epoch milliseconds rather than the contract's ISO-8601
- * string. Kept as a literal so it stays what the service actually said.
+ * request. Four fields, with `expiresAt` as a JSON number of epoch
+ * milliseconds rather than the contract's ISO-8601 string. Kept as a literal so it stays what the service actually said.
  */
 const CAPTURED_PREPARE_RESPONSE = {
   loginRequestId: '9f6ead8b-ff88-43fc-af00-7016eef7f4b3',
@@ -49,7 +46,6 @@ function payload(overrides: Record<string, unknown> = {}): Record<string, unknow
     oidcNonce: NONCE,
     oidcState: STATE,
     expiresAt: '2026-08-26T12:00:00Z',
-    prepareReceiptJws: RECEIPT,
     ...overrides,
   }
 }
@@ -61,15 +57,7 @@ describe('toSocialLoginRequest', () => {
       oidcNonce: NONCE,
       oidcState: STATE,
       expiresAt: '2026-08-26T12:00:00Z',
-      prepareReceiptJws: RECEIPT,
     })
-  })
-
-  it('treats a missing receipt as null rather than malformed', () => {
-    const { prepareReceiptJws, ...withoutReceipt } = payload()
-    expect(prepareReceiptJws).toBe(RECEIPT)
-    expect(toSocialLoginRequest(withoutReceipt).prepareReceiptJws).toBeNull()
-    expect(toSocialLoginRequest(payload({ prepareReceiptJws: null })).prepareReceiptJws).toBeNull()
   })
 
   it('ignores unknown fields rather than failing the response', () => {
@@ -79,18 +67,7 @@ describe('toSocialLoginRequest', () => {
       'loginRequestId',
       'oidcNonce',
       'oidcState',
-      'prepareReceiptJws',
     ])
-  })
-
-  it('carries a receipt through raw, whatever it is, for the receipt check to judge', () => {
-    // Rejecting a malformed receipt here would fail login on an SDK with no
-    // trust anchor, which is meant to ignore the receipt.
-    for (const receipt of ['', 'not-a-jws', `${'a'.repeat(30)}.${'b'.repeat(30)}`, 42, {}]) {
-      expect(toSocialLoginRequest(payload({ prepareReceiptJws: receipt })).prepareReceiptJws).toBe(
-        receipt,
-      )
-    }
   })
 
   it('rejects a non-UUID login request id', () => {
@@ -125,14 +102,13 @@ describe('toSocialLoginRequest', () => {
   })
 
   it('decodes the response the service sends', () => {
-    // Number `expiresAt`, no receipt. Both diverge from the contract OpenAPI and
-    // both are what the service returns, so the decoder has to take them.
+    // Number `expiresAt` diverges from the contract OpenAPI but is what the
+    // service returns, so the decoder has to take it.
     expect(toSocialLoginRequest(CAPTURED_PREPARE_RESPONSE)).toEqual({
       loginRequestId: '9f6ead8b-ff88-43fc-af00-7016eef7f4b3',
       oidcNonce: 'V3dQJq2pX2-t70oIlt0EX7I6oZLo_id94-43ywbCAL8',
       oidcState: 'VVOX5X68MHIBzK2K8eVOtad3pQAFGs2vDxY43QosYAA',
       expiresAt: CAPTURED_EXPIRES_AT_ISO,
-      prepareReceiptJws: null,
     })
   })
 
@@ -165,18 +141,6 @@ describe('toSocialLoginRequest', () => {
     ]) {
       expect(() => toSocialLoginRequest(payload({ expiresAt }))).toThrow(MalformedPayloadError)
     }
-  })
-
-  it('leaves the receipt decision to the check, which ignores any receipt without an anchor', async () => {
-    // Decoding a receipt, or its absence, buys no trust: with no trust anchor
-    // pinned the check ignores both alike, and with one it requires a receipt.
-    const decoded = toSocialLoginRequest(CAPTURED_PREPARE_RESPONSE)
-    expect(decoded.prepareReceiptJws).toBeNull()
-    const expected = (): never => {
-      throw new Error('no expectation is computed without an anchor')
-    }
-    await expect(checkPrepareReceipt(decoded.prepareReceiptJws, null, expected)).resolves.toBeNull()
-    await expect(checkPrepareReceipt(RECEIPT, null, expected)).resolves.toBeNull()
   })
 
   it('rejects a payload that is not an object', () => {

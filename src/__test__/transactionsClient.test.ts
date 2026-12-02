@@ -121,6 +121,15 @@ describe('transactions list', () => {
     )
   })
 
+  it('filters on contract execution activity', async () => {
+    const transport = new SequenceTransport([response()])
+    const transactions = createDaaUserClient(transport, 'production', NO_SIGNING).transactions
+
+    await transactions.list({ type: ['contract_execution'] })
+
+    expect(transport.sent[0]?.query).toBe('type=contract_execution')
+  })
+
   it('follows only the same transaction collection and preserves its opaque query', async () => {
     const nextQuery = 'z=last&pageAfter=backing%2Fcursor%3D&repeat=1&repeat=2&reserved=%2B%26'
     const previousQuery = 'pageBefore=opaque-value&pageSize=2'

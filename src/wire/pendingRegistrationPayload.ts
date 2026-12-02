@@ -18,7 +18,13 @@
 
 import { isUuid } from '../validation/uuid'
 import { requiredDateTime } from './instant'
-import { asObject, MalformedPayloadError, optionalString, requiredString } from './payload'
+import {
+  asObject,
+  MalformedPayloadError,
+  optionalObject,
+  optionalString,
+  requiredString,
+} from './payload'
 
 /** The service caps `SocialSession.registrationHandle` at 200 characters. */
 const HANDLE_MIN = 1
@@ -36,7 +42,43 @@ export type PendingRegistrationPayload = Readonly<{
    * the response does not carry it.
    */
   ownerGrant: string | null
+  /** `SocialSession.deviceApproval`, or null when the service doesn't send it. */
+  deviceApproval: DeviceApprovalHint | null
 }>
+
+/**
+ * DAA's answer, when the Session was answered, to whether a new device key for
+ * this end user would wait for approval from an existing device. A hint for
+ * asking the user first, not the outcome: the registration response decides.
+ *
+ * - `required`: device approval is on and the end user already has an account,
+ *   so a new device key would wait for approval.
+ * - `hasActiveDevice`: the account had a device that can approve. Always
+ *   `false` when `required` is `false`.
+ */
+export type DeviceApprovalHint = Readonly<{
+  required: boolean
+  hasActiveDevice: boolean
+}>
+
+function requiredBoolean(payload: Record<string, unknown>, name: string, label: string): boolean {
+  const value = payload[name]
+  if (typeof value !== 'boolean') {
+    throw new MalformedPayloadError(label)
+  }
+  return value
+}
+
+function optionalDeviceApproval(payload: Record<string, unknown>): DeviceApprovalHint | null {
+  const value = optionalObject(payload, 'deviceApproval')
+  if (value === null) {
+    return null
+  }
+  return Object.freeze({
+    required: requiredBoolean(value, 'required', 'deviceApproval.required'),
+    hasActiveDevice: requiredBoolean(value, 'hasActiveDevice', 'deviceApproval.hasActiveDevice'),
+  })
+}
 
 function requiredBounded(
   payload: Record<string, unknown>,
@@ -71,5 +113,6 @@ export function toPendingRegistration(value: unknown): PendingRegistrationPayloa
     // is accepted here.
     expiresAt: requiredDateTime(payload, 'expiresAt'),
     ownerGrant,
+    deviceApproval: optionalDeviceApproval(payload),
   }
 }

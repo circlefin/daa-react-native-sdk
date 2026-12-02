@@ -25,7 +25,12 @@ import type { CreateAccountRequest } from '../models/CreateAccountRequest'
 import type { CreateTransferRequest } from '../models/CreateTransferRequest'
 import type { CreateWithdrawalRequest } from '../models/CreateWithdrawalRequest'
 import type { DaaHttpRequest, DaaHttpResponse, DaaTransport } from '../transport/DaaTransport'
-import { registeredAuthKey, signingFor, unregisteredAuthKey } from './userClientSigning'
+import {
+  registeredAuthKey,
+  signingFor,
+  TEST_CLIENT_ENTITY_ID,
+  unregisteredAuthKey,
+} from './userClientSigning'
 
 /**
  * `DaaUserClient.refreshContext` and `.close()` — the two lifecycle methods.
@@ -215,6 +220,7 @@ describe('close', () => {
     let close: () => void = () => {}
     const user = createDaaUserClient(transport, 'production', {
       authKeyId: AUTH_KEY_ID,
+      clientEntityId: TEST_CLIENT_ENTITY_ID,
       resolveAuthKey: async () => {
         close()
         return authKey

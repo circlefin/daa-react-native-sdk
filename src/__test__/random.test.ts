@@ -67,7 +67,6 @@ function fakeRegistrationNative(
     registrationFlowPublicKeySpkiBase64Url: jest.fn(() => toBase64Url(new Uint8Array(91))),
     releaseRegistrationFlowKey: jest.fn(),
     signRegistrationAuthorization: jest.fn(() => toBase64Url(new Uint8Array(64))),
-    verifyPrepareReceiptSignature: jest.fn(async () => false),
     ...overrides,
   }
 }

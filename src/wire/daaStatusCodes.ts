@@ -34,9 +34,18 @@
  *
  * The signed-request mapping (`api/signedResource.ts`) matches
  * `DEVICE_AUTHORIZATION_INVALID`, `IDEMPOTENCY_KEY_REUSED`,
- * `DEVICE_AUTHORIZATION_REQUEST_MISMATCH` and `DEVICE_AUTHORIZATION_REPLAYED`.
- * The login mapping (`api/loginFailure.ts`) matches `IDEMPOTENCY_KEY_REUSED`
- * and `LOGIN_REQUEST_CONSUMED`. The unsigned deposit-address create
+ * `DEVICE_AUTHORIZATION_REQUEST_MISMATCH`, `DEVICE_AUTHORIZATION_REPLAYED` and
+ * `DEVICE_PENDING` (the signing key is still waiting for approval or in its
+ * cool-down).
+ * The login mapping (`api/loginFailure.ts`) matches `IDEMPOTENCY_KEY_REUSED`,
+ * `LOGIN_REQUEST_CONSUMED` and, on Device Registration Complete, the four
+ * add-a-device codes (`DEVICE_REGISTRATION_LIMIT`, `DEVICE_DENIED`,
+ * `DEVICE_APPROVAL_CONFLICT`, `DEVICE_APPROVAL_UNAVAILABLE`). The device
+ * approval (`api/deviceApproval.ts`) matches `DEVICE_APPROVAL_INVALID` and
+ * `DEVICE_APPROVAL_BUSY`.
+ * `PASSKEY_OWNER_CREDENTIAL_KIND_MISMATCH` is in the table because DAA returns
+ * it with `409` from Device Registration Complete when the Owner's credential
+ * is a passkey; like `AUTH_KEY_BINDING_CONFLICT` it classifies as `api`. The unsigned deposit-address create
  * (`api/DepositAddressesClient.ts`) matches `IDEMPOTENCY_KEY_REUSED`.
  * `AUTH_KEY_BINDING_CONFLICT` is in the table because DAA returns it with `409`
  * from Device Registration Complete. It classifies as `api`, so no mapping
@@ -51,6 +60,14 @@ export const DAA_STATUS_CODES = Object.freeze({
   AUTH_KEY_BINDING_CONFLICT: 420038,
   LOGIN_REQUEST_CONSUMED: 420039,
   DEVICE_AUTHORIZATION_REPLAYED: 420043,
+  PASSKEY_OWNER_CREDENTIAL_KIND_MISMATCH: 420080,
+  DEVICE_REGISTRATION_LIMIT: 420109,
+  DEVICE_DENIED: 420111,
+  DEVICE_APPROVAL_CONFLICT: 420112,
+  DEVICE_APPROVAL_UNAVAILABLE: 420113,
+  DEVICE_APPROVAL_INVALID: 420117,
+  DEVICE_PENDING: 420118,
+  DEVICE_APPROVAL_BUSY: 420120,
 } as const satisfies Readonly<Record<string, number>>)
 
 export type DaaStatusName = keyof typeof DAA_STATUS_CODES

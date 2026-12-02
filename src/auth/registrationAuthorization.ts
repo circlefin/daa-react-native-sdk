@@ -18,6 +18,8 @@
 
 // Device Registration Complete dual-header proofs.
 //
+// Complete is `POST /v1/accounts/auth/keys` with `"type": "deviceKey"`, and
+// both proofs name the registry operation `register_device_key` version 3.
 // Complete sends two JWSs, in two headers:
 //
 //   X-Registration-Flow-Authorization  typ=daa-registration-flow-authorization+jws
@@ -38,9 +40,10 @@
 // strictly and rejects any field outside that set, so adding a binding claim
 // to the device proof makes Complete fail. Keep the two builders separate.
 // Native's registration validator (`DaaRegistrationAuthorizationSigningInput`)
-// must accept this request-claims-only device payload: a native SDK that
-// requires the binding claims refuses to sign it, and Complete fails on device
-// before any request is sent.
+// must accept this request-claims-only device payload, and must allow
+// `register_device_key` version 3 on `/v1/accounts/auth/keys`: a native SDK
+// that requires the binding claims, or allows only another operation, refuses
+// to sign it, and Complete fails on device before any request is sent.
 //
 // The only bytes each key signs are its own JWS signing input. This module is
 // not exported from `index.ts`.
@@ -70,8 +73,8 @@ import { registrationCodeChallengeS256 } from './registrationCodeVerifier'
 export const REGISTRATION_FLOW_AUTHORIZATION_HEADER = 'X-Registration-Flow-Authorization'
 export const REGISTRATION_DEVICE_AUTHORIZATION_HEADER = 'X-Device-Authorization'
 
-/** Public path of `completeDeviceRegistration` (OpenAPI + signed `canonical_path`). */
-export const DEVICE_REGISTRATION_COMPLETE_PATH = '/v1/accounts/auth/deviceKeyRegistration'
+/** Public path of Device Registration Complete (OpenAPI + signed `canonical_path`). */
+export const KEY_REGISTRATION_PATH = '/v1/accounts/auth/keys'
 
 const FLOW_TYP = 'daa-registration-flow-authorization+jws'
 const DEVICE_TYP = 'daa-device-authorization+jws'
@@ -79,9 +82,9 @@ const AUDIENCE = 'circle-digital-asset-accounts'
 const JOSE_SIGNATURE_LENGTH = 64
 /** Verifier ceiling: `exp - iat` must be at most 300 seconds. */
 const AUTHORIZATION_LIFETIME_SECONDS = 300
-/** The closed discriminator/schema-version pair DAA accepts. */
-const DISCRIMINATOR = 'device_key_registration.v1'
-const SCHEMA_VERSION = 1
+/** The registry operation for a device key on `/v1/accounts/auth/keys`. */
+const DISCRIMINATOR = 'register_device_key'
+const SCHEMA_VERSION = 3
 
 export type RegistrationAuthorizationClock = Readonly<{
   nowEpochSeconds: () => number
@@ -214,7 +217,7 @@ function requestTargetClaims(args: RequestClaimInputs): object {
     schema_version: SCHEMA_VERSION,
     body_sha256: toBase64Url(sha256(args.bodyBytes)),
     idempotency_key: args.idempotencyKey,
-    canonical_path: DEVICE_REGISTRATION_COMPLETE_PATH,
+    canonical_path: KEY_REGISTRATION_PATH,
     method: 'POST',
     aud: AUDIENCE,
   }

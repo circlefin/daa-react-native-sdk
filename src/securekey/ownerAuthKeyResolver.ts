@@ -27,16 +27,22 @@
 // `DeviceContext.authKeyId` supplies the JWS `kid` alongside it.
 //
 // The lazy `NativeSecureKeyStore` is why this is a factory rather than a free
-// function. Constructing the store requires the Expo `DaaSecureKey` module, and
-// `DaaClient` construction deliberately does not; the store is therefore built
-// on first resolution and then reused, so login and every later signed write
-// share one store — and so share its in-flight `resolveOrCreate` map rather
-// than racing two independent handles for the same alias.
+// function. Reaching the store requires the Expo `DaaSecureKey` module, and
+// `DaaClient` construction deliberately does not; the store is therefore looked
+// up on first resolution. It is one store per process, shared by every
+// `DaaClient` (see `resolveNativeSecureKeyStore`), so login, every later signed
+// write, and a forget through any client share one in-flight `resolveOrCreate`
+// map rather than racing independent handles for the same alias.
 
 import { contractViolation } from '../errors'
-import { NativeSecureKeyStore } from './NativeSecureKey'
-import { resolveNativeBridge } from './resolveNativeBridge'
-import type { AppKeyIdentity, OwnerAuthKey, SecureKeyStore } from './SecureKey'
+import type { NativeSecureKeyStore } from './NativeSecureKey'
+import { resolveNativeSecureKeyStore } from './resolveNativeBridge'
+import type {
+  AppKeyIdentity,
+  OwnerAuthKey,
+  RegisteredOwnerAuthKey,
+  SecureKeyStore,
+} from './SecureKey'
 
 /**
  * Resolves the installation AuthKey for one already-known Owner.
@@ -46,7 +52,7 @@ import type { AppKeyIdentity, OwnerAuthKey, SecureKeyStore } from './SecureKey'
  * its choosing, and no store to resolve a different one from. This is the
  * shape `DaaUserSigning.resolveAuthKey` (`api/signedResource.ts`) needs,
  * because by the time `forUser` builds one it already knows which Owner it is
- * signing for. It is NOT the shape {@link createOwnerAuthKeyResolver} returns
+ * signing for. It is NOT the shape {@link AppOwnerKeys.resolveOrCreate} has
  * — see {@link AppAuthKeyResolver}.
  */
 export type OwnerAuthKeyResolver = () => Promise<OwnerAuthKey>
@@ -67,30 +73,63 @@ export type OwnerAuthKeyResolver = () => Promise<OwnerAuthKey>
 export type AppAuthKeyResolver = (clientEntityId: string) => Promise<OwnerAuthKey>
 
 /**
- * Build the resolver for one application identity.
+ * Every AuthKey operation `DaaClient` needs for one application identity,
+ * over one shared store: login and `forUser` resolve (or create) the key, while
+ * session restore reads an already-registered one, and an explicit
+ * `forgetLocalKey` deletes it.
+ *
+ * `#`-private on `DaaClient` for the same reason {@link AppAuthKeyResolver} is:
+ * a holder could reach an {@link OwnerAuthKey} and so a generic signing
+ * surface.
+ */
+export type AppOwnerKeys = Readonly<{
+  /** Resolve the Owner's AuthKey, creating it only when absent. */
+  resolveOrCreate: AppAuthKeyResolver
+  /** Read-only: the Owner's registered AuthKey and its identifiers, or `null`. */
+  resolveExisting: (clientEntityId: string) => Promise<RegisteredOwnerAuthKey | null>
+  /** Delete the Owner's AuthKey on this device. Local only; no revocation. */
+  forget: (clientEntityId: string) => Promise<void>
+}>
+
+/**
+ * Build {@link AppOwnerKeys} for one application identity.
  *
  * @param identity App-level identity (`appId`, `environment`); `null` when
  *   the SDK has no application identity to select a key with, which fails
- *   closed at the first resolution rather than at construction —
- *   `AuthClient` is built for Prepare, and Prepare never touches an
- *   AuthKey.
- * @param secureKeys Injected store, which tests substitute. Absent, the native
- *   store is constructed on first use and reused.
+ *   closed at the first use rather than at construction.
+ * @param secureKeys Injected store, which tests substitute. Absent, the
+ *   process-wide native store is looked up on first use and reused by all
+ *   three operations.
  */
-export function createOwnerAuthKeyResolver(
+export function createAppOwnerKeys(
   identity: AppKeyIdentity | null,
   secureKeys: SecureKeyStore | null,
-): AppAuthKeyResolver {
-  // The mutable slot the lazily-constructed native store fills. A closure
-  // variable rather than a field because the clients holding this resolver are
-  // sealed with `Object.freeze`.
+): AppOwnerKeys {
+  // The mutable slot the process-wide native store fills on first use. A closure
+  // variable rather than a field because the clients holding this are sealed
+  // with `Object.freeze`.
   let nativeStore: NativeSecureKeyStore | null = null
-
-  return async (clientEntityId: string) => {
+  const store = (): { store: SecureKeyStore; identity: AppKeyIdentity } => {
     if (identity === null) {
       throw contractViolation('AuthKey selection requires the DaaClient application identity')
     }
-    const store = secureKeys ?? (nativeStore ??= new NativeSecureKeyStore(resolveNativeBridge()))
-    return store.resolveOrCreate({ ...identity, clientEntityId })
+    return {
+      store: secureKeys ?? (nativeStore ??= resolveNativeSecureKeyStore()),
+      identity,
+    }
   }
+  return Object.freeze({
+    resolveOrCreate: async (clientEntityId: string) => {
+      const resolved = store()
+      return resolved.store.resolveOrCreate({ ...resolved.identity, clientEntityId })
+    },
+    resolveExisting: async (clientEntityId: string) => {
+      const resolved = store()
+      return resolved.store.resolveExisting({ ...resolved.identity, clientEntityId })
+    },
+    forget: async (clientEntityId: string) => {
+      const resolved = store()
+      return resolved.store.forget({ ...resolved.identity, clientEntityId })
+    },
+  })
 }

@@ -19,6 +19,7 @@
 import {
   Transaction,
   TransactionBlockchainLocation,
+  TransactionContractExecution,
   TransactionLocation,
   TransactionStatus,
   TransactionType,
@@ -27,6 +28,7 @@ import { requiredMoney } from './moneyPayload'
 import {
   asObject,
   MalformedPayloadError,
+  optionalObject,
   optionalString,
   requiredString,
   unrecognized,
@@ -36,8 +38,8 @@ import {
  * Wire payload -> public `Transaction` model, and the required/optional line.
  *
  * Generic object and string readers come from `wire/payload`; shared money
- * decoding comes from `wire/moneyPayload`. Transaction-specific enum and
- * location decoding remains here.
+ * decoding comes from `wire/moneyPayload`. Transaction-specific enum,
+ * location, and contract-execution summary decoding remains here.
  */
 
 const TRANSACTION_TYPES = new Map<string, TransactionType>([
@@ -47,6 +49,7 @@ const TRANSACTION_TYPES = new Map<string, TransactionType>([
   ['fx', Object.freeze({ kind: 'fx' })],
   ['fee', Object.freeze({ kind: 'fee' })],
   ['credit', Object.freeze({ kind: 'credit' })],
+  ['contract_execution', Object.freeze({ kind: 'contract_execution' })],
   ['other', Object.freeze({ kind: 'other' })],
 ])
 
@@ -112,13 +115,45 @@ function toOptionalTransactionLocation(value: unknown, field: string): Transacti
 }
 
 /**
+ * Decode the optional `contractExecution` summary (OpenAPI
+ * `ContractExecutionActivityDetails`). Absent or JSON `null` is `null`.
+ *
+ * Once present, `id`, `blockchain`, and `contractAddress` are required and
+ * `functionSelector` is optional. `blockchain` is read as a string rather than
+ * checked against the service's current chain list, so a chain added later
+ * does not fail the row. The selector pattern is not re-checked either.
+ */
+function toOptionalContractExecution(
+  payload: Record<string, unknown>,
+): TransactionContractExecution | null {
+  const summary = optionalObject(payload, 'contractExecution')
+  if (summary === null) {
+    return null
+  }
+  return new TransactionContractExecution({
+    id: requiredString(summary, 'id', 'contractExecution.id'),
+    blockchain: requiredString(summary, 'blockchain', 'contractExecution.blockchain'),
+    contractAddress: requiredString(
+      summary,
+      'contractAddress',
+      'contractExecution.contractAddress',
+    ),
+    functionSelector: optionalString(
+      summary,
+      'functionSelector',
+      'contractExecution.functionSelector',
+    ),
+  })
+}
+
+/**
  * Map a decoded `Transaction` payload onto the public model.
  *
  * Unknown additional fields are ignored and an unfamiliar present closed-set
  * or location value degrades to `unrecognized`; a missing guaranteed field
  * throws. Guaranteed fields are `id`, `type`, `status`, `amount`, `createDate`,
- * and `updateDate` — see `models/Transaction.ts`. `source` and `destination`
- * decode to `null` when absent.
+ * and `updateDate` — see `models/Transaction.ts`. `source`, `destination`, and
+ * `contractExecution` decode to `null` when absent.
  *
  * @throws MalformedPayloadError
  */
@@ -132,6 +167,7 @@ export function toTransaction(value: unknown): Transaction {
     amount: requiredMoney(payload, 'amount'),
     source: toOptionalTransactionLocation(payload['source'], 'source'),
     destination: toOptionalTransactionLocation(payload['destination'], 'destination'),
+    contractExecution: toOptionalContractExecution(payload),
     createDate: requiredString(payload, 'createDate'),
     updateDate: requiredString(payload, 'updateDate'),
   })

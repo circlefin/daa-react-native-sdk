@@ -43,7 +43,7 @@ const ID_TOKEN_MAX_LENGTH = 16384
 /**
  * A prepared social login: `PreparedSocialLogin`.
  *
- * The five public fields are what the consuming application carries through its
+ * The four public fields are what the consuming application carries through its
  * own provider login. There is deliberately no AuthKey field of any kind — no
  * `authKeyId`, no thumbprint — because AuthKey selection happens *after* the
  * Social Session response, so at this point in the flow no AuthKey has been
@@ -70,12 +70,6 @@ const ID_TOKEN_MAX_LENGTH = 16384
  * {@link PreparedSocialLogin.abandon} when the user backs out so the native
  * flow-key cache is dropped; dropping this object alone does not.
  *
- * `AuthClient.prepareSocialLogin` checks the Prepare receipt before it
- * constructs this object (`auth/prepareReceipt.ts`, `checkPrepareReceipt`), so
- * an instance only exists for a response that passed that check. Session does
- * not consume receipt claims: it sends `loginRequestId` plus the application's
- * `idToken` and `clientEntityId`.
- *
  * Not constructible by a consumer: exported from `index.ts` as a type only, and
  * the `#` private fields make the type nominal.
  */
@@ -84,31 +78,22 @@ export class PreparedSocialLogin {
   readonly loginRequestId: string
 
   /**
-   * Single-use nonce the application supplies to the social provider. Only a
-   * verified receipt's `nonce` claim binds it to `loginRequestId`, and no
-   * receipt trust anchor is pinned in this release, so it is unauthenticated
-   * relay output. Do not treat it as proof that the login request came from
-   * Circle: bind the login with the application's own OAuth `state` and its
-   * authenticated session with its backend.
+   * Single-use nonce the application supplies to the social provider. The SDK
+   * reaches DAA through the application's own backend and does not
+   * authenticate this value, so it is unauthenticated relay output. Do not
+   * treat it as proof that the login request came from Circle: bind the login
+   * with the application's own OAuth `state` and its authenticated session
+   * with its backend.
    */
   readonly oidcNonce: string
 
   /**
    * DAA correlation to bind inside or alongside the application's own OAuth
    * CSRF state. Per the contract it "must not replace app-owned redirect
-   * protection". The receipt does not bind it: DAA signs no state claim, so it
-   * is unauthenticated whether or not a trust anchor is pinned. The
-   * application's own `state` is the primary binding for the provider redirect.
+   * protection". The SDK does not authenticate it either. The application's own
+   * `state` is the primary binding for the provider redirect.
    */
   readonly oidcState: string
-
-  /**
-   * The DAA-signed Prepare receipt, verified before this object exists. Null
-   * when no trust anchor is pinned for the environment, which is every
-   * environment in this release: the SDK then ignores any receipt the service
-   * sends, and does not hand on one it has not checked.
-   */
-  readonly prepareReceiptJws: string | null
 
   /**
    * When the login request expires, as ISO-8601 text. The contract declares that
@@ -123,6 +108,8 @@ export class PreparedSocialLogin {
   readonly #idempotencyKey: string
   readonly #transport: DaaTransport
   readonly #resolveAuthKey: (clientEntityId: string) => Promise<OwnerAuthKey>
+  readonly #hasRegisteredAuthKey: (clientEntityId: string) => Promise<boolean>
+  readonly #addDeviceApproval: boolean
   #sessionConsumed = false
 
   /** @internal Constructed only by `AuthClient.prepareSocialLogin`. */
@@ -130,24 +117,26 @@ export class PreparedSocialLogin {
     readonly loginRequestId: string
     readonly oidcNonce: string
     readonly oidcState: string
-    readonly prepareReceiptJws: string | null
     readonly expiresAt: string
     readonly registrationCodeVerifier: string
     readonly registrationFlowKey: RegistrationFlowKey
     readonly idempotencyKey: string
     readonly transport: DaaTransport
     readonly resolveAuthKey: (clientEntityId: string) => Promise<OwnerAuthKey>
+    readonly hasRegisteredAuthKey: (clientEntityId: string) => Promise<boolean>
+    readonly addDeviceApproval: boolean
   }) {
     this.loginRequestId = fields.loginRequestId
     this.oidcNonce = fields.oidcNonce
     this.oidcState = fields.oidcState
-    this.prepareReceiptJws = fields.prepareReceiptJws
     this.expiresAt = fields.expiresAt
     this.#registrationCodeVerifier = fields.registrationCodeVerifier
     this.#registrationFlowKey = fields.registrationFlowKey
     this.#idempotencyKey = fields.idempotencyKey
     this.#transport = fields.transport
     this.#resolveAuthKey = fields.resolveAuthKey
+    this.#hasRegisteredAuthKey = fields.hasRegisteredAuthKey
+    this.#addDeviceApproval = fields.addDeviceApproval
     Object.freeze(this)
   }
 
@@ -157,6 +146,11 @@ export class PreparedSocialLogin {
    *
    * AuthKey selection happens only after a successful response, then the
    * returned `PendingDeviceRegistration` can call Device Registration Complete.
+   * With `addDeviceApproval` on, when DAA says a new device would wait for
+   * approval and this device has no registered AuthKey for the end user, no key
+   * is selected or created here: the result has `confirmationRequired: true`,
+   * and `complete({ confirmAddDevice: true })` creates the key once the user
+   * confirms (see `PendingDeviceRegistration`).
    *
    * `clientEntityId` is required, and there is no resolve-or-create fallback
    * behind it: the service refuses a Session that omits it. The value names an
@@ -255,18 +249,33 @@ export class PreparedSocialLogin {
       // because the service is what validates and binds that value; it is the
       // server-confirmed identity the rest of the ceremony, and every later
       // `forUser` re-resolution, is checked against.
-      const authKey = await this.#resolveAuthKey(pending.clientEntityId)
+      const boundEntityId = pending.clientEntityId
+      const resolveAuthKey = () => this.#resolveAuthKey(boundEntityId)
+      // A new device that would wait for approval: ask the user before a key
+      // exists. Without a registered key here, `complete()` creates one only
+      // once the app passes the user's confirmation. A registered key (active,
+      // or approved and in its cool-down) is resolved now as before, and DAA's
+      // registration answer decides. With the switch off the hint is ignored,
+      // as `codeSeal` is.
+      const confirmationRequired =
+        this.#addDeviceApproval &&
+        pending.deviceApproval?.required === true &&
+        !(await this.#hasRegisteredAuthKey(boundEntityId))
       return new PendingDeviceRegistration({
         registrationHandle: pending.registrationHandle,
         // The service's own echo of the bound entity, decoded from the response,
         // not the argument this method was handed. The response field is what the
         // rest of the ceremony is checked against, so it stays the one source.
-        clientEntityId: pending.clientEntityId,
+        clientEntityId: boundEntityId,
         expiresAt: pending.expiresAt,
+        deviceApproval: pending.deviceApproval,
+        confirmationRequired,
         transport: this.#transport,
         registrationCodeVerifier: this.#registrationCodeVerifier,
         registrationFlowKey: this.#registrationFlowKey,
-        authKey,
+        authKey: confirmationRequired ? null : await resolveAuthKey(),
+        resolveAuthKey,
+        addDeviceApproval: this.#addDeviceApproval,
       })
     } catch (error) {
       await releaseQuietly(this.#registrationFlowKey)
@@ -277,8 +286,9 @@ export class PreparedSocialLogin {
   /**
    * Drop the native registration-flow key for this attempt.
    *
-   * Call this when the user backs out of provider login. The JS handle going out
-   * of scope does not clear the native process cache. Safe to call more than
+   * Call this when the user backs out of provider login, or declines adding
+   * this device after `completeSocialSession` (`confirmationRequired`). The JS
+   * handle going out of scope does not clear the native process cache. Safe to call more than
    * once. After this, the attempt cannot proceed to Registration Complete.
    */
   async abandon(): Promise<void> {

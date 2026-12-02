@@ -42,6 +42,7 @@
 // elsewhere (see SECURITY.md and the `exports` map in package.json).
 
 export { DaaClient } from './DaaClient'
+export type { SessionRestoreResult } from './DaaClient'
 
 // Passkey SCA (native ceremony through Circle's hosted page). A runtime value
 // on purpose: it is the only way to reach the DaaSca native module.
@@ -80,6 +81,7 @@ export type { AccountLimitsClient, AccountLimitsUsageQuery } from './api/Account
 export type { DepositAddressListQuery, DepositAddressesClient } from './api/DepositAddressesClient'
 export type { DepositListQuery, DepositsClient } from './api/DepositsClient'
 export type { TransactionListQuery, TransactionsClient } from './api/TransactionsClient'
+export type { ContractExecutionsClient } from './api/ContractExecutionsClient'
 export type { TransferListQuery, TransfersClient } from './api/TransfersClient'
 export type { WithdrawalListQuery, WithdrawalsClient } from './api/WithdrawalsClient'
 export type { FiatAccountsClient } from './api/FiatAccountsClient'
@@ -91,12 +93,19 @@ export type {
 } from './api/WireFiatAccountsClient'
 export type { AchFiatAccountListQuery, AchFiatAccountsClient } from './api/AchFiatAccountsClient'
 export type { DaaUserClient } from './api/DaaUserClient'
+export type { ApproveDeviceArgs } from './api/deviceApproval'
 export type {
   DaaUserContext,
   DeviceContext,
   DeviceRegistrationResult,
 } from './models/DaaUserContext'
-export type { PendingDeviceRegistration } from './models/PendingDeviceRegistration'
+export type {
+  DeviceApprovalHint,
+  DeviceRegistrationRiskSignals,
+  PendingDeviceRegistration,
+} from './models/PendingDeviceRegistration'
+export type { DeviceStatus } from './models/DeviceStatus'
+export type { PendingDeviceApproval } from './models/PendingDeviceApproval'
 export type {
   Account,
   AccountPurpose,
@@ -124,6 +133,26 @@ export type {
   CreateTransferRiskSignals,
   CreateTransferSource,
 } from './models/CreateTransferRequest'
+export type {
+  ContractExecutionBlockchain,
+  CreateContractExecutionAbiRequest,
+  CreateContractExecutionRawRequest,
+  CreateContractExecutionRequest,
+} from './models/CreateContractExecutionRequest'
+export type {
+  PersistedContractExecution,
+  PreparedContractExecution,
+  PreparedContractExecutionRendering,
+} from './models/PreparedContractExecution'
+export type {
+  AbiParameter,
+  ContractExecution,
+  ContractExecutionErrorCode,
+  ContractExecutionInvocation,
+  ContractExecutionRendering,
+  ContractExecutionSource,
+  ContractExecutionStatus,
+} from './models/ContractExecution'
 export type { Address, BusinessPii } from './models/BusinessPii'
 export type { AddressObject, AddressObjectRendering } from './models/AddressObject'
 export type { DepositAddressChain, GenerateAddressRequest } from './models/GenerateAddressRequest'
@@ -145,6 +174,8 @@ export type {
   TransactionAccountLocation,
   TransactionBlockchainLocation,
   TransactionBlockchainLocationRendering,
+  TransactionContractExecution,
+  TransactionContractExecutionRendering,
   TransactionFiatLocation,
   TransactionLocation,
   TransactionRendering,
@@ -212,9 +243,13 @@ export type { DaaSdkError } from './errors'
 // `err.detail.kind`.
 export { DaaError, isDaaError } from './errors'
 export type {
+  AuthKeyRegistration,
   AuthKeyResolution,
+  DeviceApprovalCheck,
+  DeviceApprovalSigning,
   OwnerAuthKey,
   OwnerKeyIdentity,
+  RegisteredOwnerAuthKey,
   SecureKeyStore,
 } from './securekey/SecureKey'
 

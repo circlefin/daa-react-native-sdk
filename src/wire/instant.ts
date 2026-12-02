@@ -35,7 +35,10 @@ import { MalformedPayloadError, requiredString } from './payload'
 //
 // The three fields are `PreparedSocialLogin.expiresAt`,
 // `SocialSession.expiresAt` and `DeviceContext.resolvedAt`. They are the same
-// kind of field, serialised the same way, so all three accept both forms.
+// kind of field, serialised the same way, so all three accept both forms. The
+// device context's other timestamps (`expiresAt` on `pending_approval`,
+// `readyAt` on `pending_activation`) come in the same response and accept both
+// forms too.
 
 /**
  * The ISO-8601 form the contract declares for an `Instant`, with a `T`

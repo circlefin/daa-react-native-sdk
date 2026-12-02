@@ -100,7 +100,43 @@ export type DaaSdkConfiguration = Readonly<{
    * anchor.
    */
   publicApiOrigin?: string
+  /**
+   * Turns on adding a device with approval from an existing device. Off by
+   * default. When on, Device Registration Complete signs `codeSeal` into every
+   * body, and a new device on an account that already has one comes back
+   * `PENDING_APPROVAL` with a matching code. Off, the body has no `codeSeal`.
+   *
+   * Turn it on after DAA runs enclave 0.1.93 or later (older enclaves refuse
+   * every registration that carries `codeSeal`, first devices included) and
+   * before DAA turns on device approval in that environment (it then refuses a
+   * new device on an existing account without `codeSeal`, so with the switch
+   * off a second device can't be added).
+   *
+   * Keep it off in production for now: after an app restart, signing in again
+   * while a request is waiting returns that request, sealed with a code secret
+   * the app no longer has. This SDK reports its code as unavailable
+   * (`matching_code_unavailable`) only when DAA returns the request's
+   * `codeSeal`; without it, the app would show a code that can't match.
+   * Temporary: it becomes the default once every DAA environment runs 0.1.93
+   * or later and returns `codeSeal`.
+   */
+  addDeviceApproval?: boolean
 }>
+
+/**
+ * Runtime check for `addDeviceApproval`: `true`, `false`, or unset (off). A
+ * JS caller passing anything else (say, the string `'false'`) fails at
+ * construction instead of being read as on or off.
+ */
+export function assertAddDeviceApproval(value: unknown): boolean {
+  if (value === undefined) {
+    return false
+  }
+  if (typeof value !== 'boolean') {
+    throw new Error('DAA: addDeviceApproval must be a boolean')
+  }
+  return value
+}
 
 /** SDK-owned trust anchor used to authenticate absolute pagination links. */
 export function publicApiOriginFor(environment: DaaEnvironment): string {

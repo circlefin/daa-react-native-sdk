@@ -21,7 +21,12 @@ import { DEVICE_KEY_POLICY, isRecord } from '../config'
 import type { DeviceKeyPolicy } from '../config'
 import { contractViolation } from '../errors'
 import { parseSecureKeyAlias } from './alias'
-import type { NativeAuthKeyResolution, NativeSecureKeyBridge } from './NativeSecureKeyBridge'
+import { NativeSecureKeyStore } from './NativeSecureKey'
+import type {
+  NativeAuthKeyResolution,
+  NativeRegisteredAuthKey,
+  NativeSecureKeyBridge,
+} from './NativeSecureKeyBridge'
 
 // JS shape of the Expo `DaaSecureKey` native module. Identity is passed as
 // structured `{appId, environment}` fields after TypeScript parses the RN
@@ -40,7 +45,26 @@ interface DaaSecureKeyNativeModule {
   declaredKeyPolicy?: () => unknown
   resolveOrCreate(appId: string, environment: string): Promise<string>
   publicKeySpkiBase64Url(appId: string, environment: string): Promise<string>
-  acknowledgeRegistration(appId: string, environment: string): Promise<void>
+  acknowledgeRegistration(
+    appId: string,
+    environment: string,
+    authKeyId: string,
+    ownerBindingId: string,
+  ): Promise<void>
+  /**
+   * Native `DaaSecureKey.resolveExisting()`: the registration record as
+   * `{ authKeyId, ownerBindingId }`, or `null`.
+   * Read-only; never mints a key and never prompts. Optional at the type level
+   * so a native module built before it existed fails closed in the wrapper
+   * below rather than with an untyped `undefined is not a function`.
+   */
+  resolveExisting?: (appId: string, environment: string) => Promise<unknown>
+  /**
+   * Native `DaaSecureKey.forgetLocalKey()`: deletes the key and its local
+   * metadata. Local only, idempotent. Optional for the same reason as
+   * {@link resolveExisting}.
+   */
+  forgetLocalKey?: (appId: string, environment: string) => Promise<void>
   signDeviceAuthorization(
     appId: string,
     environment: string,
@@ -57,6 +81,30 @@ interface DaaSecureKeyNativeModule {
     environment: string,
     signingInputBase64Url: string,
   ): Promise<string>
+  /**
+   * The `approve_device` counterpart of {@link signDeviceAuthorization}: native
+   * checks the approval body, code secret and typed code against the signing
+   * input before any biometric prompt. Optional for the same reason as
+   * {@link resolveExisting}.
+   */
+  signDeviceApproval?: (
+    appId: string,
+    environment: string,
+    signingInputBase64Url: string,
+    requestBodyBase64Url: string,
+    codeSecretBase64Url: string,
+    enteredCode: string,
+  ) => Promise<string>
+  /**
+   * Native `DaaSecureKey.codeSecret()`, as unpadded Base64URL. Optional for
+   * the same reason as {@link resolveExisting}.
+   */
+  codeSecret?: (appId: string, environment: string) => Promise<string>
+  /**
+   * Native `DaaSecureKey.deleteCodeSecret(_:)`. Optional for the same reason
+   * as {@link resolveExisting}.
+   */
+  deleteCodeSecret?: (appId: string, environment: string, secretBase64Url: string) => Promise<void>
 }
 
 /**
@@ -102,6 +150,28 @@ function assertNativeDeclaredKeyPolicy(
 // Node / Jest have no native module: fail closed rather than silently no-op.
 // Tests inject a NativeSecureKeyBridge explicitly.
 export function resolveNativeBridge(): NativeSecureKeyBridge {
+  return wrapNativeModule(requireNativeModule())
+}
+
+// One store per native module, so per process in an app. Native keeps one key
+// per alias for the whole process, so every DaaClient must share one handle
+// cache: a forget through one client otherwise leaves another client's cached
+// handle pointing at the deleted key. Keyed by the module object rather than
+// a plain singleton so a test that installs a fresh fake gets a fresh store.
+const nativeStores = new WeakMap<DaaSecureKeyNativeModule, NativeSecureKeyStore>()
+
+/** The process-wide {@link NativeSecureKeyStore} over the DaaSecureKey module. */
+export function resolveNativeSecureKeyStore(): NativeSecureKeyStore {
+  const native = requireNativeModule()
+  let store = nativeStores.get(native)
+  if (store === undefined) {
+    store = new NativeSecureKeyStore(wrapNativeModule(native))
+    nativeStores.set(native, store)
+  }
+  return store
+}
+
+function requireNativeModule(): DaaSecureKeyNativeModule {
   const native = requireOptionalNativeModule<DaaSecureKeyNativeModule>('DaaSecureKey')
   if (native === null) {
     throw contractViolation(
@@ -111,7 +181,7 @@ export function resolveNativeBridge(): NativeSecureKeyBridge {
     )
   }
   assertNativeDeclaredKeyPolicy(native, DEVICE_KEY_POLICY)
-  return wrapNativeModule(native)
+  return native
 }
 
 function wrapNativeModule(native: DaaSecureKeyNativeModule): NativeSecureKeyBridge {
@@ -130,13 +200,55 @@ function wrapNativeModule(native: DaaSecureKeyNativeModule): NativeSecureKeyBrid
       return await native.publicKeySpkiBase64Url(identity.appId, identity.environment)
     },
 
-    async acknowledgeRegistration(alias: string): Promise<void> {
-      // Calls the acknowledgeRegistration the Expo module already exposes on
-      // both platforms; no parallel native API is introduced. Native owns
-      // idempotence and persistence (Data Protection Keychain on iOS,
-      // app-private storage on Android).
+    async acknowledgeRegistration(
+      alias: string,
+      authKeyId: string,
+      ownerBindingId: string,
+    ): Promise<void> {
+      // Native `acknowledgeRegistration(authKeyId, ownerBindingId)`, which
+      // always upserts the identifiers into the durable registration record
+      // (Data Protection Keychain on iOS, app-private storage on Android). The
+      // no-identifier variant is not reached from here: it records no ids, so
+      // a key acknowledged only that way has nothing for resolveExisting to read.
       const identity = parseSecureKeyAlias(alias)
-      await native.acknowledgeRegistration(identity.appId, identity.environment)
+      await native.acknowledgeRegistration(
+        identity.appId,
+        identity.environment,
+        authKeyId,
+        ownerBindingId,
+      )
+    },
+
+    async resolveExisting(alias: string): Promise<NativeRegisteredAuthKey | null> {
+      // Read-only on purpose: this lookup must never reach
+      // resolveOrCreate, which would mint a fresh, unregistered key.
+      const resolveExisting = native.resolveExisting
+      if (typeof resolveExisting !== 'function') {
+        throw contractViolation('native DaaSecureKey.resolveExisting is required')
+      }
+      const identity = parseSecureKeyAlias(alias)
+      const record = await resolveExisting.call(native, identity.appId, identity.environment)
+      // Only an explicit null is "no key": Expo delivers a Swift nil or a
+      // Kotlin null return as JS null. `undefined` is not a shape native
+      // sends, so it fails closed below instead of becoming "no key".
+      if (record === null) {
+        return null
+      }
+      if (!isRecord(record)) {
+        throw contractViolation('native resolveExisting returned an unknown shape')
+      }
+      // Field-level validation happens once, at the store seam
+      // (NativeSecureKeyStore), which also covers injected stand-ins.
+      return record as NativeRegisteredAuthKey
+    },
+
+    async forgetLocalKey(alias: string): Promise<void> {
+      const forgetLocalKey = native.forgetLocalKey
+      if (typeof forgetLocalKey !== 'function') {
+        throw contractViolation('native DaaSecureKey.forgetLocalKey is required')
+      }
+      const identity = parseSecureKeyAlias(alias)
+      await forgetLocalKey.call(native, identity.appId, identity.environment)
     },
 
     async sign(alias: string, messageBase64Url: string): Promise<string> {
@@ -148,12 +260,58 @@ function wrapNativeModule(native: DaaSecureKeyNativeModule): NativeSecureKeyBrid
       if (typeof native.signDeviceAuthorization !== 'function') {
         throw contractViolation('native DaaSecureKey.signDeviceAuthorization is required')
       }
+      // No prompt text crosses the bridge: the native SDK derives the
+      // biometric prompt from the validated operation itself.
       const identity = parseSecureKeyAlias(alias)
       return await native.signDeviceAuthorization(
         identity.appId,
         identity.environment,
         messageBase64Url,
       )
+    },
+
+    async signDeviceApproval(
+      alias: string,
+      messageBase64Url: string,
+      requestBodyBase64Url: string,
+      codeSecretBase64Url: string,
+      enteredCode: string,
+    ): Promise<string> {
+      // Native `DaaDeviceAuthorizationSigningInput` approval initializer (iOS)
+      // or `forDeviceApproval` (Android). Like `sign`, no prompt text crosses
+      // the bridge: native shows the matching code it derived itself.
+      const signDeviceApproval = native.signDeviceApproval
+      if (typeof signDeviceApproval !== 'function') {
+        throw contractViolation('native DaaSecureKey.signDeviceApproval is required')
+      }
+      const identity = parseSecureKeyAlias(alias)
+      return await signDeviceApproval.call(
+        native,
+        identity.appId,
+        identity.environment,
+        messageBase64Url,
+        requestBodyBase64Url,
+        codeSecretBase64Url,
+        enteredCode,
+      )
+    },
+
+    async codeSecret(alias: string): Promise<string> {
+      const codeSecret = native.codeSecret
+      if (typeof codeSecret !== 'function') {
+        throw contractViolation('native DaaSecureKey.codeSecret is required')
+      }
+      const identity = parseSecureKeyAlias(alias)
+      return await codeSecret.call(native, identity.appId, identity.environment)
+    },
+
+    async deleteCodeSecret(alias: string, secretBase64Url: string): Promise<void> {
+      const deleteCodeSecret = native.deleteCodeSecret
+      if (typeof deleteCodeSecret !== 'function') {
+        throw contractViolation('native DaaSecureKey.deleteCodeSecret is required')
+      }
+      const identity = parseSecureKeyAlias(alias)
+      await deleteCodeSecret.call(native, identity.appId, identity.environment, secretBase64Url)
     },
 
     async signRegistrationDeviceAuthorization(

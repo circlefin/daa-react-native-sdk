@@ -26,8 +26,8 @@ if (!globalThis.crypto) {
 }
 
 // Node has no Expo native module. Tests get a WebCrypto-backed fake for
-// `DaaRegistration` (randomness, flow key, receipt signature verification) so
-// production code can require the module without a silent JS fallback.
+// `DaaRegistration` (randomness, flow key) so production code can require the
+// module without a silent JS fallback.
 // `DaaSecureKey` stays absent unless a test injects it.
 jest.mock('expo-modules-core', () => {
   const { generateKeyPairSync: generateEc, webcrypto: crypto } = require('node:crypto')
@@ -56,33 +56,6 @@ jest.mock('expo-modules-core', () => {
     },
     releaseRegistrationFlowKey(id) {
       flowKeys.delete(id)
-    },
-    // Stand-in for native DaaPrepareReceiptSignature verification, with the same
-    // contract: an uncompressed P-256 point the platform must accept (WebCrypto
-    // rejects an off-curve point on import), exactly 64 bytes of JOSE R || S,
-    // and a boolean result.
-    async verifyPrepareReceiptSignature(publicKeyX963, signingInput, signature) {
-      const point = Buffer.from(publicKeyX963, 'base64url')
-      if (point.length !== 65 || point[0] !== 0x04) {
-        throw new Error('not an uncompressed P-256 point')
-      }
-      const rs = Buffer.from(signature, 'base64url')
-      if (rs.length !== 64) {
-        return false
-      }
-      const key = await crypto.subtle.importKey(
-        'raw',
-        point,
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        false,
-        ['verify'],
-      )
-      return crypto.subtle.verify(
-        { name: 'ECDSA', hash: 'SHA-256' },
-        key,
-        rs,
-        Buffer.from(signingInput, 'base64url'),
-      )
     },
   }
   return {

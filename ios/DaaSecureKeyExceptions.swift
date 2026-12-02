@@ -19,20 +19,61 @@ import ExpoModulesCore
 
 // Stable `code` values for mapNativeError. Reasons are canned — never copy
 // Keychain / Secure Enclave text into the JS message.
+//
+// Every function this module exposes is async, and an async function's
+// rejection reaches JS without the exception's code (Expo wraps it as
+// "Calling the '…' function has failed → Caused by: …"), so each reason also
+// starts with its code in brackets. mapNativeError reads that tag from the
+// innermost cause when no known code survives — the same rule DaaSca uses
+// (see DaaScaExceptions.swift).
+
+private func secureKeyReason(_ code: String, _ detail: String) -> String {
+  "[\(code)] \(detail)"
+}
 
 internal final class UserAuthRequiredException: Exception, @unchecked Sendable {
   override var code: String { "USER_AUTH_REQUIRED" }
-  override var reason: String { "User authentication is required" }
+  override var reason: String { secureKeyReason(code, "User authentication is required") }
+}
+
+// The user dismissed the LocalAuthentication prompt. Kept distinct from
+// USER_AUTH_REQUIRED: a cancel is the user's choice, not a credential problem,
+// and the TypeScript side reports it as `user_cancelled`.
+internal final class UserCancelledException: Exception, @unchecked Sendable {
+  override var code: String { "USER_CANCELLED" }
+  override var reason: String { secureKeyReason(code, "User authentication was cancelled") }
 }
 
 internal final class NotInitializedException: Exception, @unchecked Sendable {
   override var code: String { "NOT_INITIALIZED" }
-  override var reason: String { "Secure key is not initialized" }
+  override var reason: String { secureKeyReason(code, "Secure key is not initialized") }
+}
+
+// No passcode is set, so no device key can be created. The user fixes it in
+// Settings; retrying does not help.
+internal final class DeviceLockNotSetException: Exception, @unchecked Sendable {
+  override var code: String { "DEVICE_LOCK_NOT_SET" }
+  override var reason: String { secureKeyReason(code, "The device has no passcode set") }
+}
+
+// No Secure Enclave on this device (or simulator runtime), so it can never hold
+// a device key.
+internal final class DeviceNotSupportedException: Exception, @unchecked Sendable {
+  override var code: String { "DEVICE_NOT_SUPPORTED" }
+  override var reason: String { secureKeyReason(code, "The device has no secure hardware for a device key") }
+}
+
+// The typed matching code is not the code the approval body and code secret
+// produce. Checked before the Face ID / Touch ID prompt; the user can type it
+// again.
+internal final class MatchingCodeMismatchException: Exception, @unchecked Sendable {
+  override var code: String { "MATCHING_CODE_MISMATCH" }
+  override var reason: String { secureKeyReason(code, "The typed code is not the matching code") }
 }
 
 internal final class ContractViolationException: Exception, @unchecked Sendable {
   override var code: String { "CONTRACT_VIOLATION" }
-  override var reason: String { "Native secure-key operation failed" }
+  override var reason: String { secureKeyReason(code, "Native secure-key operation failed") }
 }
 
 internal func mappedSecureKeyException(_ error: Error) -> Exception {
@@ -43,14 +84,21 @@ internal func mappedSecureKeyException(_ error: Error) -> Exception {
     return ContractViolationException()
   }
   switch keyError {
-  case .authenticationFailed, .userCancelled, .deviceLocked, .devicePasscodeNotSet:
+  case .userCancelled:
+    return UserCancelledException()
+  case .authenticationFailed, .deviceLocked:
     return UserAuthRequiredException()
+  case .devicePasscodeNotSet:
+    return DeviceLockNotSetException()
+  case .secureEnclaveUnavailable:
+    return DeviceNotSupportedException()
   case .keyNotFound, .resolutionRequired:
     return NotInitializedException()
+  case .matchingCodeMismatch:
+    return MatchingCodeMismatchException()
   case .invalidAppID,
        .invalidKeychainAccessGroup,
        .invalidSigningInput,
-       .secureEnclaveUnavailable,
        .keyCreationFailed,
        .keyAccessFailed,
        .keychainEntitlementMissing,

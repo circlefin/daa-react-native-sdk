@@ -141,7 +141,19 @@ describe('secureKeyAlias', () => {
   it('rejects a clientEntityId that is not a UUID', () => {
     expect(() =>
       secureKeyAlias({ appId: 'acme', environment: 'sandbox', clientEntityId: 'not-a-uuid' }),
-    ).toThrow(/clientEntityId must be a UUID/)
+    ).toThrow(/clientEntityId must be a lowercase UUID/)
+  })
+
+  // The alias hashes the exact string, so an uppercase copy would name a
+  // different key: enrollment and restore both refuse it here.
+  it('rejects a clientEntityId that is not lowercase', () => {
+    expect(() =>
+      secureKeyAlias({
+        appId: 'acme',
+        environment: 'sandbox',
+        clientEntityId: 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE',
+      }),
+    ).toThrow(/clientEntityId must be a lowercase UUID/)
   })
 
   // Two different Owners on one installation resolve to different AuthKeys:

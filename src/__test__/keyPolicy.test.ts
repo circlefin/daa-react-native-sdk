@@ -71,6 +71,23 @@ describe('DeviceKeyPolicy closed set', () => {
   })
 })
 
+describe('DaaClient addDeviceApproval', () => {
+  it('accepts true, false or unset, and refuses any other value at construction', () => {
+    const base = {
+      appId: 'app-123',
+      environment: 'sandbox',
+      transport,
+      keyPolicy: DEVICE_KEY_POLICY,
+    }
+    expect(() => new DaaClient({ ...base } as never)).not.toThrow()
+    expect(() => new DaaClient({ ...base, addDeviceApproval: true } as never)).not.toThrow()
+    expect(() => new DaaClient({ ...base, addDeviceApproval: false } as never)).not.toThrow()
+    expect(() => new DaaClient({ ...base, addDeviceApproval: 'false' } as never)).toThrow(
+      /addDeviceApproval must be a boolean/,
+    )
+  })
+})
+
 describe('DaaClient keyPolicy', () => {
   it('rejects construction without the closed-set policy', () => {
     expect(

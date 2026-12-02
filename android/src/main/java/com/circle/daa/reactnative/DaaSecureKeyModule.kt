@@ -68,10 +68,52 @@ class DaaSecureKeyModule : Module() {
             runKey { keyFor(appId, environment).publicKeySpkiBase64Url() }
         }
 
-        // Reached from OwnerAuthKey.acknowledgeRegistration() via the TS bridge.
-        // This is the only registration-ack entry point; do not add a parallel one.
-        AsyncFunction("acknowledgeRegistration") { appId: String, environment: String ->
-            runKey { keyFor(appId, environment).acknowledgeRegistration() }
+        // Reached from OwnerAuthKey.acknowledgeRegistration(registration) via
+        // the TS bridge. This is the only registration-ack entry point; do not
+        // add a parallel one. Native always upserts the identifiers into the
+        // durable registration record, so a re-registration that assigned new
+        // ones replaces the old ones. The deprecated no-identifier variant is
+        // not reached: it records nothing resolveExisting could return.
+        AsyncFunction("acknowledgeRegistration") {
+                appId: String,
+                environment: String,
+                authKeyId: String,
+                ownerBindingId: String,
+            ->
+            runKey {
+                keyFor(appId, environment).acknowledgeRegistration(
+                    authKeyId = authKeyId,
+                    ownerBindingId = ownerBindingId,
+                )
+            }
+        }
+
+        // Read-only lookup: never mints a key and never shows
+        // a BiometricPrompt. Returns the registration record, or null when
+        // there is no key or it has no recorded identifiers.
+        AsyncFunction("resolveExisting") { appId: String, environment: String ->
+            runKey {
+                // existingKeyFor, not keyFor: this lookup must not mint an
+                // installation ID, or replace a malformed one, on its way to
+                // "no key".
+                existingKeyFor(appId, environment)?.resolveExisting()?.let { registered ->
+                    mapOf(
+                        "authKeyId" to registered.authKeyId,
+                        "ownerBindingId" to registered.ownerBindingId,
+                    )
+                }
+            }
+        }
+
+        // Explicit, user-initiated local delete of the key and its metadata.
+        // Local only: it does not revoke the key with Circle. Idempotent.
+        AsyncFunction("forgetLocalKey") { appId: String, environment: String ->
+            runKey {
+                // existingKeyFor, not keyFor: a delete must not mint an
+                // installation ID. With none, no key can exist, so there is
+                // nothing to delete.
+                existingKeyFor(appId, environment)?.forgetLocalKey()
+            }
         }
 
         // Typed native signDeviceAuthorization — not a generic sign(bytes). The
@@ -99,6 +141,63 @@ class DaaSecureKeyModule : Module() {
                         activity,
                     )
                 unpaddedBase64Url(signature)
+            }
+        }
+
+        // Typed native device approval — signDeviceAuthorization with
+        // DaaDeviceAuthorizationSigningInput.forDeviceApproval, which checks
+        // that the approval body is the one the signing input commits to, that
+        // the code secret opens its codeSeal, and that enteredCode is the code
+        // they produce, all before the BiometricPrompt. A wrong code throws
+        // MatchingCodeMismatch (MATCHING_CODE_MISMATCH). The prompt shows the
+        // code; nothing here sets its text.
+        AsyncFunction("signDeviceApproval") {
+                appId: String,
+                environment: String,
+                signingInputBase64Url: String,
+                requestBodyBase64Url: String,
+                codeSecretBase64Url: String,
+                enteredCode: String,
+            ->
+            val activity =
+                appContext.currentActivity as? FragmentActivity
+                    ?: throw ContractViolationException(
+                        "signDeviceApproval requires a FragmentActivity",
+                    )
+            runKey {
+                val signature =
+                    keyFor(appId, environment).signDeviceAuthorization(
+                        DaaDeviceAuthorizationSigningInput.forDeviceApproval(
+                            exactBytes = decodeUnpaddedBase64Url(signingInputBase64Url),
+                            requestBody = decodeUnpaddedBase64Url(requestBodyBase64Url),
+                            codeSecret = decodeUnpaddedBase64Url(codeSecretBase64Url),
+                            enteredCode = enteredCode,
+                        ),
+                        activity,
+                    )
+                unpaddedBase64Url(signature)
+            }
+        }
+
+        // The key's add-a-device code secret, kept in Keystore-encrypted
+        // storage across restarts. Never prompts. Once the TS side sends a
+        // secret it deletes it here, and keeps the sent copy in process
+        // memory only.
+        AsyncFunction("codeSecret") { appId: String, environment: String ->
+            runKey { unpaddedBase64Url(keyFor(appId, environment).codeSecret()) }
+        }
+
+        // Deletes the stored code secret only when it equals these bytes.
+        AsyncFunction("deleteCodeSecret") {
+                appId: String,
+                environment: String,
+                secretBase64Url: String,
+            ->
+            runKey {
+                // existingKeyFor, not keyFor: a delete must not mint an
+                // installation ID. With none, no key or secret can exist.
+                existingKeyFor(appId, environment)
+                    ?.deleteCodeSecret(decodeUnpaddedBase64Url(secretBase64Url))
             }
         }
 
@@ -144,7 +243,20 @@ class DaaSecureKeyModule : Module() {
         }
     }
 
-    private fun keyFor(appId: String, environmentWire: String): DaaSecureKey {
+    private fun keyFor(appId: String, environmentWire: String): DaaSecureKey =
+        resolveKey(appId, environmentWire, mintInstallationId = true)
+            ?: throw ContractViolationException()
+
+    // For resolveExisting: like keyFor, but never mints or replaces the
+    // installation ID. null when this install has none yet, so no key can exist.
+    private fun existingKeyFor(appId: String, environmentWire: String): DaaSecureKey? =
+        resolveKey(appId, environmentWire, mintInstallationId = false)
+
+    private fun resolveKey(
+        appId: String,
+        environmentWire: String,
+        mintInstallationId: Boolean,
+    ): DaaSecureKey? {
         val environment =
             DaaEnvironment.entries.find { it.wireValue == environmentWire }
                 ?: throw ContractViolationException()
@@ -156,11 +268,16 @@ class DaaSecureKeyModule : Module() {
         val context =
             appContext.reactContext?.applicationContext
                 ?: throw ContractViolationException()
+        val installation =
+            if (mintInstallationId) installationId(context) else existingInstallationId(context)
+        if (installation == null) {
+            return null
+        }
         val identity =
             DaaAuthKeyIdentity(
                 appId = appId,
                 environment = environment,
-                installationId = installationId(context),
+                installationId = installation,
             )
         val created = DaaSecureKey(context, identity)
         val raced = keys.putIfAbsent(alias, created)
@@ -178,6 +295,22 @@ class DaaSecureKeyModule : Module() {
                 return locked
             }
             val loaded = InstallationIdentityStore.loadOrCreate(context)
+            installationId = loaded
+            return loaded
+        }
+    }
+
+    private fun existingInstallationId(context: Context): UUID? {
+        val cached = installationId
+        if (cached != null) {
+            return cached
+        }
+        synchronized(installationLock) {
+            val locked = installationId
+            if (locked != null) {
+                return locked
+            }
+            val loaded = InstallationIdentityStore.loadExisting(context) ?: return null
             installationId = loaded
             return loaded
         }

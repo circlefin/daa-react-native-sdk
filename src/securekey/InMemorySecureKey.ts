@@ -19,8 +19,17 @@
 import { toBase64Url } from '../crypto/base64url'
 import { toArrayBuffer } from '../crypto/bytes'
 import { p256JwkThumbprint } from '../crypto/jwkThumbprint'
+import { randomBytes } from '../crypto/random'
 import { secureKeyAlias } from './alias'
-import type { AuthKeyResolution, OwnerAuthKey, OwnerKeyIdentity, SecureKeyStore } from './SecureKey'
+import { assertRegistration } from './registration'
+import type {
+  AuthKeyRegistration,
+  AuthKeyResolution,
+  OwnerAuthKey,
+  OwnerKeyIdentity,
+  RegisteredOwnerAuthKey,
+  SecureKeyStore,
+} from './SecureKey'
 
 // A WebCrypto-backed, in-memory implementation of the DAA Owner-key API. It
 // produces real P-256/ES256 signatures so it can drive golden vectors and unit
@@ -59,7 +68,8 @@ class InMemoryOwnerAuthKey implements OwnerAuthKey {
   // There is no durable store behind this double, so a handle always starts
   // unacknowledged and the state lives only as long as the handle does. The
   // native store persists the equivalent state in the OS keystore.
-  #acknowledged = false
+  #registration: Omit<RegisteredOwnerAuthKey, 'authKey'> | null = null
+  #codeSecret: Uint8Array | null = null
   readonly #keyPair: CryptoKeyPair
 
   constructor(keyPair: CryptoKeyPair) {
@@ -67,11 +77,18 @@ class InMemoryOwnerAuthKey implements OwnerAuthKey {
   }
 
   resolution(): AuthKeyResolution {
-    return this.#acknowledged ? 'existing' : 'created'
+    return this.#registration === null ? 'created' : 'existing'
   }
 
-  async acknowledgeRegistration(): Promise<void> {
-    this.#acknowledged = true
+  /** @internal The recorded registration, read by the store's `resolveExisting`. */
+  registration(): Omit<RegisteredOwnerAuthKey, 'authKey'> | null {
+    return this.#registration
+  }
+
+  async acknowledgeRegistration(registration: AuthKeyRegistration): Promise<void> {
+    // Same contract as the native store: UUID identifiers, always an upsert.
+    const { authKeyId, ownerBindingId } = assertRegistration(registration)
+    this.#registration = Object.freeze({ authKeyId, ownerBindingId })
   }
 
   async publicKeySpkiBase64Url(): Promise<string> {
@@ -102,10 +119,30 @@ class InMemoryOwnerAuthKey implements OwnerAuthKey {
     // caller reached; native's two validators are what actually diverge.
     return this.signExactBytes(message)
   }
+
+  async signDeviceApproval(message: Uint8Array): Promise<Uint8Array> {
+    // Same as above: one WebCrypto key. Native's body, seal and typed-code
+    // checks are not repeated here; `approveDevice` runs its own before it
+    // signs, and the native SDKs' tests pin theirs.
+    return this.signExactBytes(message)
+  }
+
+  async codeSecret(): Promise<Uint8Array> {
+    // Same contract as native: kept until deleted, a copy on every read.
+    this.#codeSecret ??= randomBytes(32)
+    return this.#codeSecret.slice()
+  }
+
+  async deleteCodeSecret(secret: Uint8Array): Promise<void> {
+    const kept = this.#codeSecret
+    if (kept !== null && kept.length === secret.length && kept.every((b, i) => b === secret[i])) {
+      this.#codeSecret = null
+    }
+  }
 }
 
 export class InMemorySecureKeyStore implements SecureKeyStore {
-  readonly #keys = new Map<string, Promise<OwnerAuthKey>>()
+  readonly #keys = new Map<string, Promise<InMemoryOwnerAuthKey>>()
 
   constructor() {
     assertDevelopmentEnvironment()
@@ -126,7 +163,24 @@ export class InMemorySecureKeyStore implements SecureKeyStore {
     return existing
   }
 
-  async #generate(): Promise<OwnerAuthKey> {
+  async resolveExisting(identity: OwnerKeyIdentity): Promise<RegisteredOwnerAuthKey | null> {
+    // Read-only, like the native store: an absent or unacknowledged key is
+    // `null`, and nothing is generated. A failed generation rethrows, as a
+    // native read failure does — a failure is never "no key".
+    const pending = this.#keys.get(secureKeyAlias(identity))
+    if (pending === undefined) {
+      return null
+    }
+    const authKey = await pending
+    const registration = authKey.registration()
+    return registration === null ? null : Object.freeze({ authKey, ...registration })
+  }
+
+  async forget(identity: OwnerKeyIdentity): Promise<void> {
+    this.#keys.delete(secureKeyAlias(identity))
+  }
+
+  async #generate(): Promise<InMemoryOwnerAuthKey> {
     const keyPair = (await getSubtle().generateKey(
       { name: 'ECDSA', namedCurve: 'P-256' },
       // Non-exportable private key; the public key is still exportable.

@@ -29,6 +29,7 @@ import { isDaaError } from '../errors'
 import type { DaaSdkError } from '../errors'
 import type { OwnerAuthKey } from '../securekey/SecureKey'
 import { InMemorySecureKeyStore } from '../testing'
+import { TEST_REGISTRATION } from './userClientSigning'
 
 const CLIENT_ENTITY_ID = '00000000-0000-4000-8000-000000000001'
 const IDEMPOTENCY_KEY = '22222222-2222-4222-a222-222222222222'
@@ -72,7 +73,7 @@ async function registeredAuthKey(): Promise<OwnerAuthKey> {
     environment: 'sandbox',
     clientEntityId: CLIENT_ENTITY_ID,
   })
-  await key.acknowledgeRegistration()
+  await key.acknowledgeRegistration(TEST_REGISTRATION)
   return key
 }
 
@@ -89,10 +90,11 @@ function baseRequest(overrides: Partial<RegistrationCompleteAuthorizationRequest
 } {
   return {
     bodyBytes: serializeBody({
+      type: 'deviceKey',
       idempotencyKey: IDEMPOTENCY_KEY,
       registrationHandle: 'h'.repeat(32),
       registrationCodeVerifier: 'v'.repeat(43),
-      authKeyPublicKey: 'I'.repeat(122),
+      deviceKeyPublicKey: 'I'.repeat(122),
     }),
     registrationHandle: 'h'.repeat(32),
     registrationCodeVerifier: 'v'.repeat(43),
@@ -146,9 +148,10 @@ describe('authorizeRegistrationComplete', () => {
     const request = {
       ...baseRequest({
         bodyBytes: serializeBody({
+          type: 'deviceKey',
           registrationHandle: 'h'.repeat(32),
           registrationCodeVerifier: 'v'.repeat(43),
-          authKeyPublicKey: 'I'.repeat(122),
+          deviceKeyPublicKey: 'I'.repeat(122),
         }),
       }),
       flowKey: await flowKey(),
@@ -184,7 +187,7 @@ describe('authorizeRegistrationComplete', () => {
       publicKeySpkiBase64Url: () => real.publicKeySpkiBase64Url(),
       thumbprint: () => real.thumbprint(),
       resolution: () => real.resolution(),
-      acknowledgeRegistration: () => real.acknowledgeRegistration(),
+      acknowledgeRegistration: (registration) => real.acknowledgeRegistration(registration),
       signExactBytes: async (message) => {
         exactBytesCalls += 1
         return real.signExactBytes(message)
@@ -234,13 +237,15 @@ describe('authorizeRegistrationComplete', () => {
     const devicePayload = jsonOf(splitCompact(deviceJws).payload) as Record<string, unknown>
     const flowPayload = jsonOf(splitCompact(flowJws).payload) as Record<string, unknown>
     expect(devicePayload).toMatchObject({
-      discriminator: 'device_key_registration.v1',
-      schema_version: 1,
+      discriminator: 'register_device_key',
+      schema_version: 3,
+      canonical_path: '/v1/accounts/auth/keys',
+      method: 'POST',
       jti: DEVICE_JTI,
     })
     expect(flowPayload).toMatchObject({
-      discriminator: 'device_key_registration.v1',
-      schema_version: 1,
+      discriminator: 'register_device_key',
+      schema_version: 3,
       profile_id: CLIENT_ENTITY_ID,
       jti: FLOW_JTI,
     })

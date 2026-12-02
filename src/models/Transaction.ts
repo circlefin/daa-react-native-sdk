@@ -28,6 +28,8 @@ import { REDACTED } from './redaction'
 // `GET /v1/accounts/transactions`. Unlike `Transfer`, a transaction leg may be
 // a fiat rail (`wire`/`ach`), and both `source` and `destination` are optional
 // ("present when available"). `status` adds `returned` over the transfer set.
+// A `contract_execution` row also carries a bounded `contractExecution`
+// summary; every other row has none.
 
 /**
  * Where a transaction is in its lifecycle (OpenAPI `TransactionStatus`).
@@ -56,6 +58,7 @@ export type TransactionType =
   | { readonly kind: 'fx' }
   | { readonly kind: 'fee' }
   | { readonly kind: 'credit' }
+  | { readonly kind: 'contract_execution' }
   | { readonly kind: 'other' }
   | { readonly kind: 'unrecognized'; readonly rawValue: string | null }
 
@@ -158,6 +161,69 @@ export type TransactionLocation =
   | TransactionFiatLocation
   | { readonly kind: 'unrecognized'; readonly rawValue: string | null }
 
+/** The redacted shape `JSON.stringify`/`toString` produce for a contract-execution summary. */
+export type TransactionContractExecutionRendering = {
+  readonly id: string
+  readonly blockchain: string
+  readonly contractAddress: string
+  readonly functionSelector: string | null
+}
+
+/**
+ * The bounded contract-execution summary on a `contract_execution` activity row
+ * (OpenAPI `ContractExecutionActivityDetails`). Full ABI parameters and raw
+ * calldata are not part of the activity row; read them with
+ * `ContractExecutionsClient.get(id)`.
+ *
+ * `id`, `blockchain`, and `contractAddress` are required once the summary is
+ * present; `functionSelector` (`0x` plus eight hex digits) is optional and
+ * decodes to `null` when absent. `blockchain` is a closed set on the service,
+ * but it is read as a string here, the same way a blockchain leg's `chain` is,
+ * so a chain added later does not fail the row.
+ *
+ * `contractAddress` is redacted the same way a blockchain leg's `address` is.
+ */
+export class TransactionContractExecution {
+  readonly id: string
+  readonly blockchain: string
+  readonly functionSelector: string | null
+  readonly #contractAddress: string
+
+  /** @internal Constructed only by the SDK's response decoder. */
+  constructor(fields: {
+    id: string
+    blockchain: string
+    contractAddress: string
+    functionSelector: string | null
+  }) {
+    this.id = fields.id
+    this.blockchain = fields.blockchain
+    this.functionSelector = fields.functionSelector
+    this.#contractAddress = fields.contractAddress
+    Object.freeze(this)
+  }
+
+  get contractAddress(): string {
+    return this.#contractAddress
+  }
+
+  toJSON(): TransactionContractExecutionRendering {
+    return {
+      id: this.id,
+      blockchain: this.blockchain,
+      contractAddress: REDACTED,
+      functionSelector: this.functionSelector,
+    }
+  }
+
+  toString(): string {
+    return (
+      `TransactionContractExecution(id=${this.id}, blockchain=${this.blockchain}, ` +
+      `contractAddress=${REDACTED}, functionSelector=${this.functionSelector ?? 'null'})`
+    )
+  }
+}
+
 /** The redacted shape `JSON.stringify(transaction)` produces. */
 export type TransactionRendering = {
   readonly id: string
@@ -166,6 +232,7 @@ export type TransactionRendering = {
   readonly amount: { readonly amount: string; readonly currency: string }
   readonly source: TransactionLocation | null
   readonly destination: TransactionLocation | null
+  readonly contractExecution: TransactionContractExecutionRendering | null
   readonly createDate: string
   readonly updateDate: string
 }
@@ -180,11 +247,15 @@ export type TransactionRendering = {
  * `updateDate`. Those six are marked required, and every service path that
  * produces a transaction always sets them. `source` and `destination` are
  * documented "when available", and the service omits an absent leg rather than
- * sending JSON `null`.
+ * sending JSON `null`. `contractExecution` is present only on a
+ * `contract_execution` row (the service sends it on no other type) and is
+ * `null` when absent; on such a row
+ * `amount` is the requested native value, which may be `"0"`.
  *
  * **`amount` does not appear in any default rendering.** It sits behind a
  * prototype accessor, so `Object.keys`, `JSON.stringify`, spread, `for...in`,
- * and `console.log` do not reach it. A blockchain leg redacts its own address.
+ * and `console.log` do not reach it. A blockchain leg redacts its own address,
+ * and a contract-execution summary redacts its contract address.
  *
  * Not constructible by a consumer: exported from `index.ts` as a type only,
  * and the `#amount` field makes the type nominal.
@@ -195,6 +266,7 @@ export class Transaction {
   readonly status: TransactionStatus
   readonly source: TransactionLocation | null
   readonly destination: TransactionLocation | null
+  readonly contractExecution: TransactionContractExecution | null
   readonly createDate: string
   readonly updateDate: string
   readonly #amount: Money
@@ -207,6 +279,7 @@ export class Transaction {
     readonly amount: Money
     readonly source: TransactionLocation | null
     readonly destination: TransactionLocation | null
+    readonly contractExecution: TransactionContractExecution | null
     readonly createDate: string
     readonly updateDate: string
   }) {
@@ -215,6 +288,7 @@ export class Transaction {
     this.status = fields.status
     this.source = fields.source
     this.destination = fields.destination
+    this.contractExecution = fields.contractExecution
     this.createDate = fields.createDate
     this.updateDate = fields.updateDate
     this.#amount = fields.amount
@@ -233,6 +307,7 @@ export class Transaction {
       amount: this.#amount.toJSON(),
       source: this.source,
       destination: this.destination,
+      contractExecution: this.contractExecution === null ? null : this.contractExecution.toJSON(),
       createDate: this.createDate,
       updateDate: this.updateDate,
     }

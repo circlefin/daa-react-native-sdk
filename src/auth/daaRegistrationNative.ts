@@ -17,14 +17,13 @@
  */
 
 import { requireOptionalNativeModule } from 'expo-modules-core'
-import { fromBase64Url, toBase64Url } from '../crypto/base64url'
+import { fromBase64Url } from '../crypto/base64url'
 import { contractViolation, isDaaError } from '../errors'
 
 // JS shape of the Expo `DaaRegistration` native module. Separate from
-// `DaaSecureKey`: this module bridges DaaSecureRandom, DaaRegistrationFlowKey,
-// and platform verification of the Prepare receipt signature. The flow-key
-// private key stays in the native cache keyed by the handle id; only Base64URL
-// strings cross the bridge.
+// `DaaSecureKey`: this module bridges DaaSecureRandom and
+// DaaRegistrationFlowKey. The flow-key private key stays in the native cache
+// keyed by the handle id; only Base64URL strings cross the bridge.
 
 export const DAA_REGISTRATION_MODULE = 'DaaRegistration'
 
@@ -41,19 +40,6 @@ export interface DaaRegistrationNativeModule {
    * key, returning unpadded Base64URL of the 64-byte JOSE `R || S` signature.
    */
   signRegistrationAuthorization(id: string, signingInputBase64Url: string): string
-  /**
-   * Native ES256 verification of a Prepare receipt signature, delegated to the
-   * native SDKs' `DaaPrepareReceiptSignature` (CryptoKit on iOS,
-   * `java.security` on Android). All three arguments are unpadded
-   * Base64URL — the uncompressed P-256 point of a pinned key, the exact JWS
-   * signing input, and the 64-byte JOSE `R || S` signature. Resolves `true`
-   * only for a valid signature; rejects when the key is not a P-256 point.
-   */
-  verifyPrepareReceiptSignature(
-    publicKeyX963Base64Url: string,
-    signingInputBase64Url: string,
-    signatureBase64Url: string,
-  ): Promise<boolean>
 }
 
 export function optionalDaaRegistrationNative(): DaaRegistrationNativeModule | null {
@@ -180,37 +166,6 @@ export function nativeSignRegistrationAuthorization(
     )
   }
   return bytes
-}
-
-/**
- * Verify one ES256 signature with platform crypto.
- *
- * Only a literal `true` from native counts as verified. Anything else — `false`,
- * a non-boolean, a rejection, a missing function on an older host build — is
- * not a pass: a rejection or a missing function is a `contract_violation`, and
- * any other value is `false`.
- */
-export async function nativeVerifyPrepareReceiptSignature(
-  native: DaaRegistrationNativeModule,
-  args: Readonly<{ publicKeyX963: Uint8Array; signingInput: Uint8Array; signature: Uint8Array }>,
-): Promise<boolean> {
-  if (typeof native.verifyPrepareReceiptSignature !== 'function') {
-    throw contractViolation('native DaaRegistration.verifyPrepareReceiptSignature is required')
-  }
-  let result: unknown
-  try {
-    result = await native.verifyPrepareReceiptSignature(
-      toBase64Url(args.publicKeyX963),
-      toBase64Url(args.signingInput),
-      toBase64Url(args.signature),
-    )
-  } catch (err) {
-    if (isDaaError(err)) {
-      throw err
-    }
-    throw contractViolation('native Prepare receipt signature verification failed')
-  }
-  return result === true
 }
 
 /**
