@@ -31,7 +31,7 @@
 // | Lifetime | durable, survives the app | **one login attempt** |
 // | Scope | `{environment, customer application, Owner (clientEntityId), installation}` | nothing; it is anonymous |
 // | Storage | Secure Enclave / Android Keystore, via `SecureKeyStore` | process memory only |
-// | Exported at | Device Registration Complete (`authKeyPublicKey`) | **Prepare** (`registrationFlowPublicKey`) |
+// | Exported at | Device Registration Complete (`deviceKeyPublicKey`) | **Prepare** (`registrationFlowPublicKey`) |
 // | Selected | only *after* the Social Session response | before Prepare |
 // | Authorizes | DAA operations, via `X-Device-Authorization` | nothing |
 //

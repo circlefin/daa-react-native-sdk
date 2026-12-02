@@ -18,6 +18,7 @@
 
 import {
   contractViolation,
+  deviceRegistrationFailure,
   idempotencyConflict,
   loginRequestExpired,
   type DaaError,
@@ -43,8 +44,16 @@ import { readDaaStatusCode } from '../wire/errorEnvelope'
  * - `LOGIN_REQUEST_CONSUMED` (`420039`) is `contract_violation`. An identical
  *   successful step converges and never returns it, so it means that a
  *   different request used the login request.
- * - DAA also returns `409` for `AUTH_KEY_BINDING_CONFLICT` (`420038`), which
- *   classifies as `api`, not retryable. A `409` without a code that this
+ * - The four add-a-device codes, which only Device Registration Complete
+ *   sends: `DEVICE_REGISTRATION_LIMIT` (`420109`) is
+ *   `device_registration_limit`, with `retryAfterSeconds` when `Retry-After` is
+ *   a whole number of seconds; `DEVICE_DENIED` (`420111`) is `device_denied`;
+ *   `DEVICE_APPROVAL_CONFLICT` (`420112`) is `device_approval_conflict`; and
+ *   `DEVICE_APPROVAL_UNAVAILABLE` (`420113`) is `device_approval_unavailable`.
+ *   See `deviceRegistrationFailure`.
+ * - DAA also returns `409` for `AUTH_KEY_BINDING_CONFLICT` (`420038`) and for
+ *   `PASSKEY_OWNER_CREDENTIAL_KIND_MISMATCH` (`420080`), which classify as
+ *   `api`, not retryable. A `409` without a code that this
  *   SDK classifies, or without a readable body, is `api` too. So no status
  *   alone produces `idempotency_conflict`.
  *
@@ -71,5 +80,33 @@ export function loginStepFailure(
       correlationId,
     )
   }
+  if (isDaaStatus(daaStatusCode, 'DEVICE_REGISTRATION_LIMIT')) {
+    return deviceRegistrationFailure(
+      'device_registration_limit',
+      correlationId,
+      retryAfterSeconds(response),
+    )
+  }
+  if (isDaaStatus(daaStatusCode, 'DEVICE_DENIED')) {
+    return deviceRegistrationFailure('device_denied', correlationId)
+  }
+  if (isDaaStatus(daaStatusCode, 'DEVICE_APPROVAL_CONFLICT')) {
+    return deviceRegistrationFailure('device_approval_conflict', correlationId)
+  }
+  if (isDaaStatus(daaStatusCode, 'DEVICE_APPROVAL_UNAVAILABLE')) {
+    return deviceRegistrationFailure('device_approval_unavailable', correlationId)
+  }
   return null
+}
+
+/**
+ * `Retry-After` as whole seconds, or `null` when it is absent or in any other
+ * form (an HTTP date, a fraction, a sign). DAA sends seconds.
+ */
+function retryAfterSeconds(response: DaaHttpResponse): number | null {
+  const value = headerValueIgnoringCase(response.headers, 'Retry-After')?.trim()
+  if (value === undefined || !/^\d{1,9}$/.test(value)) {
+    return null
+  }
+  return Number(value)
 }

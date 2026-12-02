@@ -85,7 +85,26 @@ describe('toPendingRegistration', () => {
       clientEntityId: UUID,
       expiresAt: EXPIRES_AT,
       ownerGrant: null,
+      deviceApproval: null,
     })
+  })
+
+  it('reads deviceApproval when DAA sends it', () => {
+    expect(
+      toPendingRegistration(session({ deviceApproval: { required: true, hasActiveDevice: false } }))
+        .deviceApproval,
+    ).toEqual({ required: true, hasActiveDevice: false })
+    expect(toPendingRegistration(session({ deviceApproval: null })).deviceApproval).toBeNull()
+  })
+
+  it.each([
+    ['not an object', 'yes'],
+    ['required missing', { hasActiveDevice: true }],
+    ['hasActiveDevice missing', { required: true }],
+    ['required not a boolean', { required: 'true', hasActiveDevice: true }],
+    ['hasActiveDevice not a boolean', { required: true, hasActiveDevice: 1 }],
+  ])('refuses a deviceApproval with %s', (_, deviceApproval) => {
+    expect(() => toPendingRegistration(session({ deviceApproval }))).toThrow(MalformedPayloadError)
   })
 
   it('captures ownerGrant when present without treating it as verified', () => {
@@ -175,10 +194,12 @@ describe('requireOwnerGrantFlowKeyThumbprint', () => {
 })
 
 describe('toDeviceRegistrationResult', () => {
-  const deviceContext = {
-    deviceCredentialStatus: 'active',
+  /** The `KeyCredential` `/v1/accounts/auth/keys` returns for an active device key. */
+  const keyCredential = {
+    type: 'deviceKey',
+    credentialStatus: 'active',
     ownerBindingId: UUID,
-    authKeyId: UUID,
+    credentialId: UUID,
     resolvedAt: EXPIRES_AT,
   }
 
@@ -190,20 +211,8 @@ describe('toDeviceRegistrationResult', () => {
     return result.context.deviceContext.resolvedAt
   }
 
-  function recoveryPending(expiresAt: unknown): Record<string, unknown> {
-    return { status: 'RECOVERY_PENDING', recoveryReference: 'r'.repeat(16), expiresAt }
-  }
-
-  function recoveryExpiresAt(expiresAt: unknown): string {
-    const result = toDeviceRegistrationResult(recoveryPending(expiresAt), UUID)
-    if (result.status !== 'RECOVERY_PENDING') {
-      throw new Error('expected RECOVERY_PENDING')
-    }
-    return result.expiresAt
-  }
-
-  it('decodes a flat DeviceContext as ACTIVE', () => {
-    const result = toDeviceRegistrationResult(deviceContext, UUID)
+  it('decodes an active KeyCredential as ACTIVE', () => {
+    const result = toDeviceRegistrationResult(keyCredential, UUID)
     expect(result.status).toBe('ACTIVE')
     if (result.status === 'ACTIVE') {
       expect(result.context.clientEntityId).toBe(UUID)
@@ -214,41 +223,23 @@ describe('toDeviceRegistrationResult', () => {
   it('takes either wire form for resolvedAt and hands on one normalised instant', () => {
     // Pinned to the instant, not to an ISO *shape*: a seconds-vs-milliseconds
     // misreading, or an off-by-one, still produces a well-formed timestamp.
-    expect(resolvedAtOf({ ...deviceContext, resolvedAt: EPOCH_MILLIS })).toBe(EPOCH_MILLIS_ISO)
-    expect(resolvedAtOf({ ...deviceContext, resolvedAt: 1 })).toBe('1970-01-01T00:00:00.001Z')
+    expect(resolvedAtOf({ ...keyCredential, resolvedAt: EPOCH_MILLIS })).toBe(EPOCH_MILLIS_ISO)
+    expect(resolvedAtOf({ ...keyCredential, resolvedAt: 1 })).toBe('1970-01-01T00:00:00.001Z')
     // The string form is passed through untouched.
-    expect(resolvedAtOf(deviceContext)).toBe(EXPIRES_AT)
+    expect(resolvedAtOf(keyCredential)).toBe(EXPIRES_AT)
   })
 
   it('rejects a resolvedAt that is neither wire form', () => {
     for (const resolvedAt of [...BAD_EPOCHS, ...BAD_DATE_TEXT]) {
-      expect(() => toDeviceRegistrationResult({ ...deviceContext, resolvedAt }, UUID)).toThrow(
+      expect(() => toDeviceRegistrationResult({ ...keyCredential, resolvedAt }, UUID)).toThrow(
         MalformedPayloadError,
       )
     }
   })
 
-  it('ignores extra response fields on a flat DeviceContext', () => {
-    const result = toDeviceRegistrationResult({ ...deviceContext, extra: 1 }, UUID)
+  it('ignores extra response fields on a KeyCredential', () => {
+    const result = toDeviceRegistrationResult({ ...keyCredential, extra: 1 }, UUID)
     expect(result.status).toBe('ACTIVE')
-  })
-
-  it('decodes a wrapped ACTIVE into a nominal DaaUserContext', () => {
-    const result = toDeviceRegistrationResult(
-      {
-        status: 'ACTIVE',
-        context: {
-          clientEntityId: UUID,
-          deviceContext,
-        },
-      },
-      UUID,
-    )
-    expect(result.status).toBe('ACTIVE')
-    if (result.status === 'ACTIVE') {
-      expect(result.context.clientEntityId).toBe(UUID)
-      expect(result.context.deviceContext.deviceCredentialStatus).toBe('active')
-    }
   })
 
   it('rejects a context minted via ctx.constructor for a different Owner', () => {
@@ -258,13 +249,7 @@ describe('toDeviceRegistrationResult', () => {
     // `DaaUserContext` through `ctx.constructor`, with no import of this
     // module at all. The constructor is brand-gated, so calling it that way
     // throws instead of minting a second ACTIVE context for a different Owner.
-    const result = toDeviceRegistrationResult(
-      {
-        status: 'ACTIVE',
-        context: { clientEntityId: UUID, deviceContext },
-      },
-      UUID,
-    )
+    const result = toDeviceRegistrationResult(keyCredential, UUID)
     if (result.status !== 'ACTIVE') {
       throw new Error('expected ACTIVE')
     }
@@ -275,7 +260,7 @@ describe('toDeviceRegistrationResult', () => {
     try {
       new Ctor({
         clientEntityId: forgedOwnerId,
-        deviceContext: { ...deviceContext, ownerBindingId: forgedOwnerId },
+        deviceContext: { ...result.context.deviceContext, ownerBindingId: forgedOwnerId },
       })
     } catch (err) {
       thrown = err
@@ -284,64 +269,20 @@ describe('toDeviceRegistrationResult', () => {
     expect(isDaaError(thrown)).toBe(true)
   })
 
-  it('rejects a wrapped ACTIVE whose clientEntityId diverges from Social Session', () => {
-    expect(() =>
-      toDeviceRegistrationResult(
-        {
-          status: 'ACTIVE',
-          context: {
-            clientEntityId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-            deviceContext,
-          },
-        },
-        UUID,
-      ),
-    ).toThrow(MalformedPayloadError)
-  })
-
-  it('decodes RECOVERY_PENDING without a context', () => {
-    const result = toDeviceRegistrationResult(
-      {
-        status: 'RECOVERY_PENDING',
-        recoveryReference: 'r'.repeat(16),
-        expiresAt: EXPIRES_AT,
-      },
-      UUID,
-    )
-    expect(result.status).toBe('RECOVERY_PENDING')
-  })
-
-  it('takes either wire form for a RECOVERY_PENDING expiresAt', () => {
-    expect(recoveryExpiresAt(EPOCH_MILLIS)).toBe(EPOCH_MILLIS_ISO)
-    expect(recoveryExpiresAt(1)).toBe('1970-01-01T00:00:00.001Z')
-    expect(recoveryExpiresAt(EXPIRES_AT)).toBe(EXPIRES_AT)
-  })
-
-  it('rejects a RECOVERY_PENDING expiresAt that is neither wire form', () => {
-    for (const expiresAt of [...BAD_EPOCHS, ...BAD_DATE_TEXT]) {
-      expect(() => toDeviceRegistrationResult(recoveryPending(expiresAt), UUID)).toThrow(
-        MalformedPayloadError,
-      )
+  it('rejects the shapes /v1/accounts/auth/keys never returns', () => {
+    const deviceContext = {
+      deviceCredentialStatus: 'active',
+      ownerBindingId: UUID,
+      authKeyId: UUID,
+      resolvedAt: EXPIRES_AT,
     }
-  })
-
-  it('rejects an unknown status rather than degrading', () => {
-    expect(() => toDeviceRegistrationResult({ status: 'PENDING' }, UUID)).toThrow(
-      MalformedPayloadError,
-    )
-  })
-
-  it('rejects RECOVERY_PENDING that also carries a context', () => {
-    expect(() =>
-      toDeviceRegistrationResult(
-        {
-          status: 'RECOVERY_PENDING',
-          recoveryReference: 'r'.repeat(16),
-          expiresAt: EXPIRES_AT,
-          context: { clientEntityId: UUID },
-        },
-        UUID,
-      ),
-    ).toThrow(MalformedPayloadError)
+    for (const payload of [
+      deviceContext,
+      { status: 'ACTIVE', context: { clientEntityId: UUID, deviceContext } },
+      { status: 'RECOVERY_PENDING', recoveryReference: 'r'.repeat(16), expiresAt: EXPIRES_AT },
+      { status: 'PENDING' },
+    ]) {
+      expect(() => toDeviceRegistrationResult(payload, UUID)).toThrow(MalformedPayloadError)
+    }
   })
 })

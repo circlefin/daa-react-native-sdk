@@ -27,9 +27,10 @@ const AUTH_KEY_ID = '99999999-8888-4777-8666-555555555555'
 function activeContext() {
   const result = toDeviceRegistrationResult(
     {
-      deviceCredentialStatus: 'active',
+      type: 'deviceKey',
+      credentialStatus: 'active',
       ownerBindingId: OWNER_BINDING_ID,
-      authKeyId: AUTH_KEY_ID,
+      credentialId: AUTH_KEY_ID,
       resolvedAt: '2026-08-26T12:00:00Z',
     },
     CLIENT_ENTITY_ID,

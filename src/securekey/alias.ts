@@ -188,9 +188,17 @@ function assertAppIdWithin(value: string, maxLength: number): void {
   }
 }
 
-function assertClientEntityId(clientEntityId: string): void {
-  if (!isUuid(clientEntityId)) {
-    throw contractViolation('clientEntityId must be a UUID to namespace the secure key')
+/**
+ * The one rule for a `clientEntityId` that names a key, on enrollment and
+ * session restore alike. {@link deriveKeyScope} hashes the exact string, so
+ * the same UUID in another letter case would name a different key. DAA
+ * serializes UUIDs in lowercase, so only that form is accepted: a
+ * differently cased value fails here, loudly, instead of enrolling under one
+ * alias and later restoring from another.
+ */
+export function assertClientEntityId(clientEntityId: string): void {
+  if (!isUuid(clientEntityId) || clientEntityId !== clientEntityId.toLowerCase()) {
+    throw contractViolation('clientEntityId must be a lowercase UUID to namespace the secure key')
   }
 }
 

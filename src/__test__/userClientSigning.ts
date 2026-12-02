@@ -32,6 +32,12 @@ import { InMemorySecureKeyStore } from '../testing'
 /** The `kid` these tests pin. Any UUID; `authorizeExactRequest` requires one. */
 export const TEST_AUTH_KEY_ID = '11111111-1111-4111-8111-111111111111'
 
+/** The identifiers Circle's registration acknowledgement records in these tests. */
+export const TEST_REGISTRATION = Object.freeze({
+  authKeyId: TEST_AUTH_KEY_ID,
+  ownerBindingId: '22222222-2222-4222-8222-222222222222',
+})
+
 /** The Owner these tests resolve an AuthKey for. Any UUID; namespaces the key. */
 export const TEST_CLIENT_ENTITY_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -44,6 +50,7 @@ export const TEST_CLIENT_ENTITY_ID = '00000000-0000-4000-8000-000000000001'
  */
 export const NO_SIGNING: DaaUserSigning = Object.freeze({
   authKeyId: TEST_AUTH_KEY_ID,
+  clientEntityId: TEST_CLIENT_ENTITY_ID,
   resolveAuthKey: async (): Promise<OwnerAuthKey> => {
     throw new Error('this test must not resolve the AuthKey')
   },
@@ -56,7 +63,7 @@ export async function registeredAuthKey(): Promise<OwnerAuthKey> {
     environment: 'sandbox',
     clientEntityId: TEST_CLIENT_ENTITY_ID,
   })
-  await key.acknowledgeRegistration()
+  await key.acknowledgeRegistration(TEST_REGISTRATION)
   return key
 }
 
@@ -77,6 +84,7 @@ export function signingFor(
   let resolutions = 0
   return {
     authKeyId,
+    clientEntityId: TEST_CLIENT_ENTITY_ID,
     resolveAuthKey: async () => {
       resolutions += 1
       return authKey

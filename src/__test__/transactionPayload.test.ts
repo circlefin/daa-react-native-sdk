@@ -224,7 +224,16 @@ describe('redaction', () => {
 
   it('keeps every sensitive value off the transaction object as an own property', () => {
     expect(Object.getOwnPropertyNames(transaction).sort()).toEqual(
-      ['id', 'type', 'status', 'source', 'destination', 'createDate', 'updateDate'].sort(),
+      [
+        'id',
+        'type',
+        'status',
+        'source',
+        'destination',
+        'contractExecution',
+        'createDate',
+        'updateDate',
+      ].sort(),
     )
     expect(Object.getOwnPropertyNames(transaction.destination as object).sort()).toEqual(
       ['kind', 'chain'].sort(),
@@ -264,5 +273,83 @@ describe('redaction', () => {
     const revealing = inspect(transaction, { showHidden: true, getters: true, depth: null })
     expect(revealing).toContain('10.00')
     expect(revealing).toContain('0xSECRET')
+  })
+})
+
+describe('contract execution activity', () => {
+  const EXECUTION_ID = '44444444-4444-4444-8444-444444444444'
+  const CONTRACT = '0x1111111111111111111111111111111111111111'
+  const ROW =
+    '"id":"txn-ce","type":"contract_execution","status":"complete",' +
+    '"amount":{"amount":"0","currency":"ETH"},' +
+    '"source":{"type":"account","id":"22222222-2222-4222-8222-222222222222"},' +
+    `"destination":{"type":"blockchain","chain":"ETH","address":"${CONTRACT}"},` +
+    '"createDate":"2026-01-01T00:00:00Z","updateDate":"2026-01-02T00:00:00Z"'
+
+  function row(summary: string | null): Transaction {
+    return decode(`{${ROW}${summary === null ? '' : `,"contractExecution":${summary}`}}`)
+  }
+
+  it('decodes the type and the bounded summary, with a zero native amount', () => {
+    const transaction = row(
+      `{"id":"${EXECUTION_ID}","blockchain":"ETH","contractAddress":"${CONTRACT}","functionSelector":"0x095ea7b3"}`,
+    )
+    expect(transaction.type).toEqual({ kind: 'contract_execution' })
+    expect(transaction.amount.amount).toBe('0')
+    expect(transaction.contractExecution?.id).toBe(EXECUTION_ID)
+    expect(transaction.contractExecution?.blockchain).toBe('ETH')
+    expect(transaction.contractExecution?.contractAddress).toBe(CONTRACT)
+    expect(transaction.contractExecution?.functionSelector).toBe('0x095ea7b3')
+  })
+
+  it('decodes a summary without a selector, and keeps an unfamiliar chain', () => {
+    const transaction = row(
+      `{"id":"${EXECUTION_ID}","blockchain":"FUTURECHAIN","contractAddress":"${CONTRACT}","extra":1}`,
+    )
+    expect(transaction.contractExecution?.functionSelector).toBeNull()
+    expect(transaction.contractExecution?.blockchain).toBe('FUTURECHAIN')
+  })
+
+  it('is null when absent, when null, and on every other type', () => {
+    expect(row(null).contractExecution).toBeNull()
+    expect(row('null').contractExecution).toBeNull()
+    expect(decodeComplete().contractExecution).toBeNull()
+  })
+
+  it('rejects a present summary missing a required field', () => {
+    for (const missing of ['id', 'blockchain', 'contractAddress']) {
+      const fields: Record<string, string> = {
+        id: EXECUTION_ID,
+        blockchain: 'ETH',
+        contractAddress: CONTRACT,
+      }
+      delete fields[missing]
+      expect(() => row(JSON.stringify(fields))).toThrow(MalformedPayloadError)
+    }
+  })
+
+  it('redacts the contract address from every default rendering', () => {
+    const transaction = row(
+      `{"id":"${EXECUTION_ID}","blockchain":"ETH","contractAddress":"${CONTRACT}"}`,
+    )
+    expect(Object.getOwnPropertyNames(transaction.contractExecution as object).sort()).toEqual(
+      ['id', 'blockchain', 'functionSelector'].sort(),
+    )
+    const rendered = JSON.stringify(transaction.contractExecution)
+    expect(rendered).not.toContain(CONTRACT)
+    expect(String(transaction.contractExecution)).not.toContain(CONTRACT)
+    expect(JSON.parse(JSON.stringify(transaction)).contractExecution).toEqual({
+      id: EXECUTION_ID,
+      blockchain: 'ETH',
+      contractAddress: '<redacted>',
+      functionSelector: null,
+    })
+  })
+
+  it('still degrades a type added later to unrecognized', () => {
+    expect(transactionWith('type', '"contract_deployment"').type).toEqual({
+      kind: 'unrecognized',
+      rawValue: 'contract_deployment',
+    })
   })
 })

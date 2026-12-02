@@ -18,24 +18,15 @@
 
 import { requireOptionalNativeModule } from 'expo-modules-core'
 import { AuthClient } from '../api/AuthClient'
-import { requireDaaRegistrationNative } from '../auth/daaRegistrationNative'
 import { registrationCodeChallengeS256 } from '../auth/registrationCodeVerifier'
 import { DEVICE_KEY_POLICY } from '../config'
 import { fromBase64Url } from '../crypto/base64url'
-import { p256JwkThumbprint } from '../crypto/jwkThumbprint'
 import { DaaClient } from '../DaaClient'
 import { isDaaError } from '../errors'
 import type { DaaSdkError } from '../errors'
 import { PreparedSocialLogin } from '../models/PreparedSocialLogin'
 import type { DaaHttpRequest, DaaHttpResponse, DaaTransport } from '../transport/DaaTransport'
 import { isUuidV4 } from '../validation/uuid'
-import {
-  generateReceiptSigningKey,
-  receiptClaims,
-  signReceipt,
-  trustAnchorFor,
-  type ReceiptSigningKey,
-} from './prepareReceiptSigning'
 
 /**
  * `AuthClient.prepareSocialLogin`, end to end through the client.
@@ -64,7 +55,6 @@ const LOGIN_REQUEST_ID = '3f1a2b4c-5d6e-4f70-8192-a3b4c5d6e7f8'
 const CLIENT_ENTITY_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 const NONCE = 'n'.repeat(48)
 const STATE = 's'.repeat(48)
-const RECEIPT = `eyJhbGciOiJFUzI1NiJ9.${'p'.repeat(64)}.c2ln`
 const EXPIRES_AT = '2026-08-26T12:00:00Z'
 
 const PREPARED = `{"loginRequestId":"${LOGIN_REQUEST_ID}","oidcNonce":"${NONCE}","oidcState":"${STATE}","expiresAt":"${EXPIRES_AT}"}`
@@ -137,6 +127,7 @@ describe('the request', () => {
     const body = sentBody(transport)
     for (const forbidden of [
       'authKeyPublicKey',
+      'deviceKeyPublicKey',
       'authKeyId',
       'authKeyThumbprint',
       'publicKey',
@@ -261,21 +252,19 @@ describe('the response', () => {
       'loginRequestId',
       'oidcNonce',
       'oidcState',
-      'prepareReceiptJws',
     ])
     expect(prepared.loginRequestId).toBe(LOGIN_REQUEST_ID)
     expect(prepared.oidcNonce).toBe(NONCE)
     expect(prepared.oidcState).toBe(STATE)
-    expect(prepared.prepareReceiptJws).toBeNull()
     expect(prepared.expiresAt).toBe(EXPIRES_AT)
     expect(Object.isFrozen(prepared)).toBe(true)
   })
 
   it('returns a usable PreparedSocialLogin from the body the service sends', async () => {
     // The `201` body below is a captured response to this client's own
-    // Prepare request. It differs from the contract in two ways —
-    // `expiresAt` is a JSON number of epoch milliseconds, and there is no
-    // `prepareReceiptJws` — so this is the end-to-end case, not just the decoder's.
+    // Prepare request. It differs from the contract in that `expiresAt` is a
+    // JSON number of epoch milliseconds, so this is the end-to-end case, not
+    // just the decoder's.
     const { client } = clientFor({
       bodyBytes: new TextEncoder().encode(
         '{"data":{"loginRequestId":"9f6ead8b-ff88-43fc-af00-7016eef7f4b3",' +
@@ -288,26 +277,25 @@ describe('the response', () => {
 
     expect(prepared).toBeInstanceOf(PreparedSocialLogin)
     expect(prepared.loginRequestId).toBe('9f6ead8b-ff88-43fc-af00-7016eef7f4b3')
-    expect(prepared.prepareReceiptJws).toBeNull()
     // Normalised at the decode boundary: the public field is the ISO-8601 string
     // whichever form arrived, so a consumer never branches on the wire's type.
     expect(prepared.expiresAt).toBe('2026-09-01T19:13:44.580Z')
   })
 
-  it('ignores a receipt when no trust anchor is pinned, and login proceeds as if none arrived', async () => {
-    // Anything in the receipt member — a well-formed JWS, a malformed string, a
-    // value of the wrong type — is ignored alike, and none reaches the application.
-    for (const receiptMember of [`"${RECEIPT}"`, '"not-a-jws"', '42', '{"alg":"none"}']) {
+  it('ignores response members it does not know', async () => {
+    // Whatever type an unknown member has, it is ignored and none of it reaches
+    // the application.
+    for (const member of ['"text"', '42', '{"a":1}', 'null']) {
       const { client } = clientFor({
         bodyBytes: envelope(
-          `{"loginRequestId":"${LOGIN_REQUEST_ID}","oidcNonce":"${NONCE}","oidcState":"${STATE}","expiresAt":"${EXPIRES_AT}","prepareReceiptJws":${receiptMember}}`,
+          `{"loginRequestId":"${LOGIN_REQUEST_ID}","oidcNonce":"${NONCE}","oidcState":"${STATE}","expiresAt":"${EXPIRES_AT}","unknownMember":${member}}`,
         ),
       })
       const prepared = await client.prepareSocialLogin({ provider: 'GOOGLE' })
       expect(prepared).toBeInstanceOf(PreparedSocialLogin)
       expect(prepared.loginRequestId).toBe(LOGIN_REQUEST_ID)
       expect(prepared.oidcNonce).toBe(NONCE)
-      expect(prepared.prepareReceiptJws).toBeNull()
+      expect(Object.keys(prepared)).not.toContain('unknownMember')
     }
   })
 
@@ -566,170 +554,6 @@ describe('the response', () => {
     })
 
     await expect(client.prepareSocialLogin({ provider: 'GOOGLE' })).rejects.toBe(failure)
-  })
-})
-
-/**
- * A transport standing in for DAA with a receipt signer configured: it reads
- * the challenge and flow key the SDK sent and signs a receipt over them, the
- * way the service's Prepare does. `tamper` models a relay rewriting the
- * response on the way back.
- */
-class ReceiptIssuingTransport implements DaaTransport {
-  readonly sent: DaaHttpRequest[] = []
-
-  constructor(
-    private readonly key: ReceiptSigningKey,
-    private readonly tamper: (
-      claims: Record<string, unknown>,
-      data: Record<string, unknown>,
-    ) => void = () => {},
-  ) {}
-
-  async send(request: DaaHttpRequest): Promise<DaaHttpResponse> {
-    this.sent.push(request)
-    const body = JSON.parse(new TextDecoder().decode(request.bodyBytes!)) as Record<string, string>
-    const now = Math.floor(Date.now() / 1000)
-    const claims = receiptClaims(
-      {
-        loginRequestId: LOGIN_REQUEST_ID,
-        nonce: NONCE,
-        provider: body['provider']!,
-        environment: 'sandbox',
-        registrationCodeChallenge: body['registrationCodeChallenge']!,
-        registrationFlowKeyThumbprint: p256JwkThumbprint(
-          fromBase64Url(body['registrationFlowPublicKey']!),
-        ),
-      },
-      now,
-    )
-    const data: Record<string, unknown> = {
-      loginRequestId: LOGIN_REQUEST_ID,
-      oidcNonce: NONCE,
-      oidcState: STATE,
-      expiresAt: EXPIRES_AT,
-    }
-    this.tamper(claims, data)
-    if (!('prepareReceiptJws' in data)) {
-      data['prepareReceiptJws'] = await signReceipt(this.key, claims)
-    }
-    return {
-      status: 201,
-      headers: {},
-      bodyBytes: new TextEncoder().encode(JSON.stringify({ data })),
-    }
-  }
-}
-
-describe('the Prepare receipt with a trust anchor pinned', () => {
-  let key: ReceiptSigningKey
-
-  beforeAll(async () => {
-    key = await generateReceiptSigningKey('sandbox-receipt-1')
-  })
-
-  function anchoredClient(transport: DaaTransport): AuthClient {
-    return new AuthClient({
-      transport,
-      environment: 'sandbox',
-      prepareReceiptTrustAnchor: trustAnchorFor([key]),
-    })
-  }
-
-  it('returns the PreparedSocialLogin when the receipt binds this attempt', async () => {
-    const transport = new ReceiptIssuingTransport(key)
-    const prepared = await anchoredClient(transport).prepareSocialLogin({ provider: 'GOOGLE' })
-    expect(prepared.loginRequestId).toBe(LOGIN_REQUEST_ID)
-    expect(prepared.oidcNonce).toBe(NONCE)
-    expect(prepared.prepareReceiptJws).not.toBeNull()
-  })
-
-  it.each([
-    [
-      'a missing receipt',
-      (_c: Record<string, unknown>, d: Record<string, unknown>) => {
-        d['prepareReceiptJws'] = null
-      },
-    ],
-    [
-      'a malformed receipt',
-      (_c: Record<string, unknown>, d: Record<string, unknown>) => {
-        d['prepareReceiptJws'] = 'not-a-jws'
-      },
-    ],
-    [
-      'a receipt that is not a string',
-      (_c: Record<string, unknown>, d: Record<string, unknown>) => {
-        d['prepareReceiptJws'] = 42
-      },
-    ],
-    [
-      'a relay-substituted challenge',
-      (c: Record<string, unknown>) => {
-        c['registrationCodeChallenge'] = registrationCodeChallengeS256(
-          'another-attempt-verifier-'.repeat(2),
-        )
-      },
-    ],
-    [
-      'a relay-substituted flow key',
-      (c: Record<string, unknown>) => {
-        c['registrationFlowKeyThumbprint'] = 'xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M'
-      },
-    ],
-    [
-      "another attempt's nonce in the response",
-      (_c: Record<string, unknown>, d: Record<string, unknown>) => {
-        d['oidcNonce'] = 'z'.repeat(48)
-      },
-    ],
-    [
-      "another attempt's loginRequestId in the response",
-      (_c: Record<string, unknown>, d: Record<string, unknown>) => {
-        d['loginRequestId'] = CLIENT_ENTITY_ID
-      },
-    ],
-    [
-      'another environment',
-      (c: Record<string, unknown>) => {
-        c['environment'] = 'production'
-      },
-    ],
-    [
-      'an expired receipt',
-      (c: Record<string, unknown>) => {
-        c['iat'] = 1_700_000_000
-        c['exp'] = 1_700_000_600
-      },
-    ],
-  ])('fails closed on %s, before anything reaches the application', async (_name, tamper) => {
-    const release = jest.spyOn(requireDaaRegistrationNative(), 'releaseRegistrationFlowKey')
-    try {
-      const transport = new ReceiptIssuingTransport(key, tamper)
-      expect(
-        await detailOf(anchoredClient(transport).prepareSocialLogin({ provider: 'GOOGLE' })),
-      ).toEqual({ kind: 'prepare_receipt_invalid' })
-      expect(release).toHaveBeenCalledTimes(1)
-    } finally {
-      release.mockRestore()
-    }
-  })
-
-  it('fails closed on a receipt signed by a key the anchor does not pin', async () => {
-    const stranger = await generateReceiptSigningKey(key.kid)
-    const transport = new ReceiptIssuingTransport(stranger)
-    expect(
-      await detailOf(anchoredClient(transport).prepareSocialLogin({ provider: 'GOOGLE' })),
-    ).toEqual({ kind: 'prepare_receipt_invalid' })
-  })
-
-  it('checks the requested provider, not one the relay reports', async () => {
-    const transport = new ReceiptIssuingTransport(key, (c) => {
-      c['provider'] = 'APPLE'
-    })
-    expect(
-      await detailOf(anchoredClient(transport).prepareSocialLogin({ provider: 'GOOGLE' })),
-    ).toEqual({ kind: 'prepare_receipt_invalid' })
   })
 })
 

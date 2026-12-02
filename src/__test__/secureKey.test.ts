@@ -18,7 +18,10 @@
 
 import { fromBase64Url } from '../crypto/base64url'
 import { toArrayBuffer } from '../crypto/bytes'
+import { DaaError } from '../errors'
+import type { AuthKeyRegistration } from '../securekey/SecureKey'
 import { InMemorySecureKeyStore } from '../testing'
+import { TEST_REGISTRATION } from './userClientSigning'
 
 const CLIENT_ENTITY_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -39,8 +42,75 @@ describe('InMemorySecureKeyStore', () => {
   it('reports created until acknowledgement, then existing', async () => {
     const key = await new InMemorySecureKeyStore().resolveOrCreate(identity)
     expect(key.resolution()).toBe('created')
-    await key.acknowledgeRegistration()
+    await key.acknowledgeRegistration(TEST_REGISTRATION)
     expect(key.resolution()).toBe('existing')
+  })
+
+  it('resolveExisting never creates a key, and finds only an acknowledged one', async () => {
+    const store = new InMemorySecureKeyStore()
+    await expect(store.resolveExisting(identity)).resolves.toBeNull()
+    // Still nothing: the read above did not mint a key behind the alias.
+    const key = await store.resolveOrCreate(identity)
+    expect(key.resolution()).toBe('created')
+    await expect(store.resolveExisting(identity)).resolves.toBeNull()
+
+    await key.acknowledgeRegistration(TEST_REGISTRATION)
+    const restored = await store.resolveExisting(identity)
+    expect(restored).toMatchObject(TEST_REGISTRATION)
+    expect(restored?.authKey).toBe(key)
+  })
+
+  it('resolveExisting rethrows a failed key generation instead of reporting no key', async () => {
+    const store = new InMemorySecureKeyStore()
+    const generateKey = jest
+      .spyOn(globalThis.crypto.subtle, 'generateKey')
+      .mockRejectedValueOnce(new Error('keystore unavailable'))
+    try {
+      const creating = store.resolveOrCreate(identity)
+      // Read while the generation is still in flight, so it awaits that failure.
+      const reading = store.resolveExisting(identity)
+      await expect(creating).rejects.toThrow('keystore unavailable')
+      await expect(reading).rejects.toThrow('keystore unavailable')
+    } finally {
+      generateKey.mockRestore()
+    }
+  })
+
+  it.each<[string, unknown]>([
+    ['no argument', undefined],
+    ['null', null],
+    ['a non-UUID authKeyId', { ...TEST_REGISTRATION, authKeyId: 'kid' }],
+  ])('rejects an acknowledgement with %s as contract_violation', async (_label, registration) => {
+    const key = await new InMemorySecureKeyStore().resolveOrCreate(identity)
+    const err = await key
+      .acknowledgeRegistration(registration as AuthKeyRegistration)
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(DaaError)
+    expect((err as DaaError).detail.kind).toBe('contract_violation')
+    expect(key.resolution()).toBe('created')
+  })
+
+  it('upserts the recorded identifiers on re-acknowledgement', async () => {
+    const store = new InMemorySecureKeyStore()
+    const key = await store.resolveOrCreate(identity)
+    await key.acknowledgeRegistration(TEST_REGISTRATION)
+    const next = {
+      authKeyId: '33333333-3333-4333-8333-333333333333',
+      ownerBindingId: '44444444-4444-4444-8444-444444444444',
+    }
+    await key.acknowledgeRegistration(next)
+    await expect(store.resolveExisting(identity)).resolves.toMatchObject(next)
+  })
+
+  it('forget drops the key so the next resolution mints a new one', async () => {
+    const store = new InMemorySecureKeyStore()
+    const key = await store.resolveOrCreate(identity)
+    await key.acknowledgeRegistration(TEST_REGISTRATION)
+    await store.forget(identity)
+    await expect(store.resolveExisting(identity)).resolves.toBeNull()
+    await expect(store.resolveOrCreate(identity)).resolves.not.toBe(key)
+    // Idempotent.
+    await expect(store.forget(identity)).resolves.toBeUndefined()
   })
 
   it('exposes a non-empty SPKI public key and a stable thumbprint', async () => {

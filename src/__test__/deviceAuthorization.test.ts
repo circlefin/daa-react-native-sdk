@@ -29,6 +29,7 @@ import { isDaaError } from '../errors'
 import type { DaaSdkError } from '../errors'
 import type { OwnerAuthKey } from '../securekey/SecureKey'
 import { InMemorySecureKeyStore } from '../testing'
+import { TEST_REGISTRATION } from './userClientSigning'
 
 const AUTH_KEY_ID = '11111111-1111-4111-8111-111111111111'
 const IDEMPOTENCY_KEY = '22222222-2222-4222-a222-222222222222'
@@ -60,12 +61,19 @@ const clock: DeviceAuthorizationClock = {
 
 const REGISTRY: ReadonlyArray<{
   operation: DeviceAuthorizationOperation
+  /** `1` unless given: only `register_device_key` (on `/v1/accounts/auth/keys`) is version 3. */
+  schemaVersion?: 3
   method: 'GET' | 'POST'
   canonicalPath: string
 }> = [
   { operation: 'create_account', method: 'POST', canonicalPath: '/v1/accounts' },
   { operation: 'transfer', method: 'POST', canonicalPath: '/v1/accounts/transfers' },
   { operation: 'withdrawal', method: 'POST', canonicalPath: '/v1/accounts/withdrawals' },
+  {
+    operation: 'contract_execution',
+    method: 'POST',
+    canonicalPath: '/v1/accounts/contractExecutions',
+  },
   {
     operation: 'complete_social_login',
     method: 'POST',
@@ -74,8 +82,9 @@ const REGISTRY: ReadonlyArray<{
   { operation: 'get_device_context', method: 'GET', canonicalPath: '/v1/accounts/auth/context' },
   {
     operation: 'register_device_key',
+    schemaVersion: 3,
     method: 'POST',
-    canonicalPath: '/v1/accounts/auth/deviceKeyRegistration',
+    canonicalPath: '/v1/accounts/auth/keys',
   },
 ]
 
@@ -85,7 +94,7 @@ async function registeredKey(): Promise<OwnerAuthKey> {
     environment: 'sandbox',
     clientEntityId: '00000000-0000-4000-8000-000000000001',
   })
-  await key.acknowledgeRegistration()
+  await key.acknowledgeRegistration(TEST_REGISTRATION)
   return key
 }
 
@@ -258,7 +267,7 @@ describe('authorizeExactRequest', () => {
     for (const entry of REGISTRY) {
       expect(deviceAuthorizationProfile(entry.operation)).toEqual({
         discriminator: entry.operation,
-        schemaVersion: 1,
+        schemaVersion: entry.schemaVersion ?? 1,
         method: entry.method,
         canonicalPath: entry.canonicalPath,
       })
@@ -271,7 +280,7 @@ describe('authorizeExactRequest', () => {
       )
       expect(claims).toMatchObject({
         discriminator: entry.operation,
-        schema_version: 1,
+        schema_version: entry.schemaVersion ?? 1,
         method: entry.method,
         canonical_path: entry.canonicalPath,
       })
@@ -326,9 +335,10 @@ describe('authorizeExactRequest', () => {
     const compact = await compactJws(key, {
       operation: 'register_device_key',
       bodyBytes: serializeBody({
+        type: 'deviceKey',
         idempotencyKey: IDEMPOTENCY_KEY,
         registrationHandle: 'h'.repeat(32),
-        authKeyPublicKey: 'I'.repeat(122),
+        deviceKeyPublicKey: 'I'.repeat(122),
       }),
     })
     expect(jsonOf(splitCompact(compact).header)).toMatchObject({
@@ -337,6 +347,8 @@ describe('authorizeExactRequest', () => {
     })
     expect(jsonOf(splitCompact(compact).payload)).toMatchObject({
       discriminator: 'register_device_key',
+      schema_version: 3,
+      canonical_path: '/v1/accounts/auth/keys',
     })
   })
 
@@ -348,7 +360,7 @@ describe('authorizeExactRequest', () => {
       publicKeySpkiBase64Url: () => real.publicKeySpkiBase64Url(),
       thumbprint: () => real.thumbprint(),
       resolution: () => real.resolution(),
-      acknowledgeRegistration: () => real.acknowledgeRegistration(),
+      acknowledgeRegistration: (registration) => real.acknowledgeRegistration(registration),
       signExactBytes: async (message) => {
         exactBytesCalls += 1
         return real.signExactBytes(message)

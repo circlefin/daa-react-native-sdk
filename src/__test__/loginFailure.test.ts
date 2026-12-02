@@ -203,6 +203,59 @@ describe.each(STEPS)('$name failure mapping', ({ index, run }) => {
     })
   })
 
+  it('maps 409 with PASSKEY_OWNER_CREDENTIAL_KIND_MISMATCH (420080) to a non-retryable api failure', async () => {
+    const { call } = await run(failure(409, 420080))
+
+    expect(await detailOf(call)).toEqual({
+      kind: 'api',
+      httpStatus: 409,
+      daaStatusCode: 420080,
+      retryable: false,
+    })
+  })
+
+  it.each([
+    [403, 420111, 'device_denied'],
+    [409, 420112, 'device_approval_conflict'],
+    [409, 420113, 'device_approval_unavailable'],
+  ] as const)('maps %i with %i to %s with the correlation id', async (status, code, kind) => {
+    const { call, transport } = await run(failure(status, code))
+
+    expect(await detailOf(call)).toEqual({ kind, correlationId: REQUEST_ID })
+    expect(transport.sent).toHaveLength(index + 1)
+  })
+
+  it('maps 429 with DEVICE_REGISTRATION_LIMIT (420109) to device_registration_limit with Retry-After seconds', async () => {
+    const limited = failure(429, 420109)
+    const { call } = await run({
+      ...limited,
+      headers: { ...limited.headers, 'retry-after': '540' },
+    })
+
+    expect(await detailOf(call)).toEqual({
+      kind: 'device_registration_limit',
+      retryAfterSeconds: 540,
+      correlationId: REQUEST_ID,
+    })
+  })
+
+  it.each([undefined, 'Wed, 21 Oct 2026 07:28:00 GMT', '1.5', '-1'])(
+    'leaves retryAfterSeconds off device_registration_limit when Retry-After is %p',
+    async (retryAfter) => {
+      const limited = failure(429, 420109)
+      const headers =
+        retryAfter === undefined
+          ? limited.headers
+          : { ...limited.headers, 'Retry-After': retryAfter }
+      const { call } = await run({ ...limited, headers })
+
+      expect(await detailOf(call)).toEqual({
+        kind: 'device_registration_limit',
+        correlationId: REQUEST_ID,
+      })
+    },
+  )
+
   it('does not treat a 409 without a classified code as idempotency_conflict', async () => {
     const { call } = await run({ status: 409, headers: {}, bodyBytes: null })
 

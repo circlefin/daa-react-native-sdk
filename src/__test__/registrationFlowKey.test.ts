@@ -185,7 +185,6 @@ function fakeRegistrationNative(): DaaRegistrationNativeModule {
       void signingInputBase64Url
       return fakeSignature(next)
     }),
-    verifyPrepareReceiptSignature: jest.fn(async () => false),
   }
 }
 

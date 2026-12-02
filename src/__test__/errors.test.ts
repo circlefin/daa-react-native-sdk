@@ -22,8 +22,6 @@ import {
   isDaaError,
   loginRequestExpired,
   mapNativeError,
-  prepareReceiptInvalid,
-  withRequestId,
 } from '../errors'
 
 describe('the login-attempt errors', () => {
@@ -33,16 +31,6 @@ describe('the login-attempt errors', () => {
     // The recovery is a new prepare, not a retry, so there is no `retryable` flag
     // for a caller to misread.
     expect(err.detail).not.toHaveProperty('retryable')
-  })
-
-  it('models an invalid Prepare receipt as its own kind, keeping the cause off the detail', () => {
-    const cause = new Error('native detail')
-    const err = prepareReceiptInvalid('the Prepare receipt has expired', cause)
-    expect(err.detail).toEqual({ kind: 'prepare_receipt_invalid' })
-    // The recovery is a new prepare, not a retry of this one.
-    expect(err.detail).not.toHaveProperty('retryable')
-    expect(err.message).toBe('DAA: the Prepare receipt has expired')
-    expect(err.cause).toBe(cause)
   })
 
   it('can attach a correlation id to a contract violation without interpolating a JWS', () => {
@@ -73,10 +61,6 @@ describe('a request id with control characters', () => {
       'idempotencyConflict',
       () => idempotencyConflict('22222222-2222-4222-a222-222222222222', HOSTILE),
     ],
-    [
-      'withRequestId',
-      () => withRequestId(prepareReceiptInvalid('the Prepare receipt has expired'), HOSTILE),
-    ],
   ])('%s keeps only printable ASCII in the message', (_name, build) => {
     const err = build()
     expect(err.message.endsWith(' (requestId=abcdef)')).toBe(true)
@@ -86,28 +70,6 @@ describe('a request id with control characters', () => {
   it('keeps the exact id on the idempotency_conflict detail', () => {
     const err = idempotencyConflict('22222222-2222-4222-a222-222222222222', HOSTILE)
     expect(err.detail).toHaveProperty('correlationId', HOSTILE)
-  })
-})
-
-describe('withRequestId', () => {
-  it('names the id in the message and keeps the kind, the cause and the stack', () => {
-    const cause = new Error('verifier detail')
-    const original = prepareReceiptInvalid('the Prepare receipt has expired', cause)
-    const err = withRequestId(original, 'req-1')
-    expect(err.detail).toEqual({ kind: 'prepare_receipt_invalid' })
-    expect(err.message).toBe('DAA: the Prepare receipt has expired (requestId=req-1)')
-    expect(err.cause).toBe(cause)
-    // The frames are the original throw site's, not this wrapper's.
-    const frames = (stack: string | undefined) => (stack ?? '').split('\n').slice(1)
-    expect(frames(err.stack)).toEqual(frames(original.stack))
-    expect(err.stack?.split('\n')[0]).toContain('(requestId=req-1)')
-  })
-
-  it('puts a request id holding replace patterns into the stack literally', () => {
-    const original = prepareReceiptInvalid('the Prepare receipt has expired')
-    const err = withRequestId(original, "a$'b$&c$$d")
-    expect(err.message).toBe("DAA: the Prepare receipt has expired (requestId=a$'b$&c$$d)")
-    expect(err.stack?.split('\n')[0]).toBe(`DaaError: ${err.message}`)
   })
 })
 
@@ -128,6 +90,88 @@ describe('mapNativeError', () => {
 
     expect(mapNativeError(new Error('anything else')).detail.kind).toBe('contract_violation')
     expect(mapNativeError(undefined).detail.kind).toBe('contract_violation')
+  })
+
+  it.each([
+    [
+      'DEVICE_LOCK_NOT_SET',
+      'device_lock_not_set',
+      'DAA: the device has no screen lock or biometric set up',
+    ],
+    // Neutral on purpose: on Android this code can also mean the hardware is
+    // only temporarily unavailable, so the message must not say it is missing.
+    [
+      'DEVICE_NOT_SUPPORTED',
+      'device_not_supported',
+      'DAA: secure hardware is unavailable for this operation',
+    ],
+    [
+      'KEY_INVALIDATED',
+      'key_invalidated',
+      'DAA: the device key was invalidated and cannot be recovered',
+    ],
+  ])('maps the device-state code %s to %s with a canned message', (code, kind, message) => {
+    const err = mapNativeError(
+      Object.assign(new Error('KeyPermanentlyInvalidatedException: Key permanently invalidated'), {
+        code,
+      }),
+    )
+    expect(err.detail).toEqual({ kind })
+    expect(err.message).toBe(message)
+  })
+
+  it('maps a dismissed prompt to user_cancelled, not to a credential or authentication failure', () => {
+    const cancelled = mapNativeError(
+      Object.assign(new Error('LAErrorUserCancel -2'), { code: 'USER_CANCELLED' }),
+    )
+    expect(cancelled.detail).toEqual({ kind: 'user_cancelled' })
+    expect(cancelled.message).not.toMatch(/LAError/)
+    expect(cancelled.cause).toBeInstanceOf(Error)
+  })
+
+  // iOS async rejections reach JS without the native code, wrapped by Expo; the
+  // iOS module tags the innermost message with the code instead.
+  function expoWrapped(tagged: string, code?: string): Error {
+    const err = new Error(
+      `Calling the 'signDeviceAuthorization' function has failed\n→ Caused by: ${tagged}`,
+    )
+    return code === undefined ? err : Object.assign(err, { code })
+  }
+
+  it.each([
+    ['USER_CANCELLED', 'user_cancelled'],
+    ['USER_AUTH_REQUIRED', 'local_user_authentication_required'],
+    ['NOT_INITIALIZED', 'device_not_initialized'],
+    ['DEVICE_LOCK_NOT_SET', 'device_lock_not_set'],
+    ['DEVICE_NOT_SUPPORTED', 'device_not_supported'],
+  ])('reads the [%s] tag from an Expo-wrapped iOS rejection with no code', (code, kind) => {
+    const err = mapNativeError(expoWrapped(`[${code}] canned native reason`))
+    expect(err.detail).toEqual({ kind })
+    expect(err.message).not.toMatch(/canned native reason|Calling the/)
+  })
+
+  it('reads the tag when Expo leaves its own ERR_FUNCTION_CALL code', () => {
+    const err = mapNativeError(
+      expoWrapped('[USER_CANCELLED] User authentication was cancelled', 'ERR_FUNCTION_CALL'),
+    )
+    expect(err.detail).toEqual({ kind: 'user_cancelled' })
+  })
+
+  it('prefers a known code over a tag', () => {
+    const err = mapNativeError(expoWrapped('[USER_CANCELLED] x', 'USER_AUTH_REQUIRED'))
+    expect(err.detail).toEqual({ kind: 'local_user_authentication_required' })
+  })
+
+  it.each([
+    ['an unknown tag', expoWrapped('[SOMETHING_ELSE] x')],
+    [
+      'a tag that is not on the innermost cause',
+      new Error('[USER_CANCELLED] outer\n→ Caused by: x'),
+    ],
+    ['a tag that is not at the start', expoWrapped('reason [USER_CANCELLED]')],
+    ['a lower-case tag', expoWrapped('[user_cancelled] x')],
+  ])('falls back to contract_violation for %s', (_label, native) => {
+    expect(mapNativeError(native).detail).toEqual({ kind: 'contract_violation' })
   })
 
   it('passes an already-structured DaaError through unchanged', () => {

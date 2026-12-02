@@ -31,22 +31,22 @@
 // Operation identity is the digest-pinned Owner-authorization registry:
 // `discriminator` + `schema_version` are the lookup key. The verifier resolves
 // method and `canonical_path` from that entry; it does not infer the operation
-// from the path. Callers name one of the six closed operations — they cannot
+// from the path. Callers name one of the eight closed operations — they cannot
 // pass a free-form `/v1` path.
 //
 // The header carries the published `typ` (`aw-device-authorization+jws`).
 //
 // Production `OwnerAuthKey.signExactBytes` reaches native
 // `signDeviceAuthorization` via the Expo bridge. Tests use
-// `InMemorySecureKeyStore`. The create-account, transfer, and withdrawal
-// clients reach this through `api/signedResource.ts` rather than calling it
-// directly.
+// `InMemorySecureKeyStore`. The create-account, transfer, withdrawal, and
+// contract-execution clients reach this through `api/signedResource.ts` rather
+// than calling it directly.
 
-import { toBase64Url } from '../crypto/base64url'
+import { fromBase64Url, toBase64Url } from '../crypto/base64url'
 import { randomUuidV4 } from '../crypto/random'
 import { sha256 } from '../crypto/sha256'
 import { contractViolation, mapNativeError } from '../errors'
-import type { OwnerAuthKey } from '../securekey/SecureKey'
+import type { DeviceApprovalCheck, OwnerAuthKey } from '../securekey/SecureKey'
 import { isUuid } from '../validation/uuid'
 
 export const DEVICE_AUTHORIZATION_HEADER = 'X-Device-Authorization'
@@ -57,6 +57,8 @@ const JOSE_SIGNATURE_LENGTH = 64
 /** Verifier ceiling: `exp - iat` must be at most 300 seconds. */
 const AUTHORIZATION_LIFETIME_SECONDS = 300
 const SCHEMA_VERSION = 1
+/** `register_device_key` is version 3: the device key operation on `/v1/accounts/auth/keys`. */
+const REGISTER_DEVICE_KEY_SCHEMA_VERSION = 3
 
 /**
  * Closed Owner-authorization registry (v1). Wire `discriminator` values from
@@ -66,13 +68,15 @@ export type DeviceAuthorizationOperation =
   | 'create_account'
   | 'transfer'
   | 'withdrawal'
+  | 'contract_execution'
   | 'complete_social_login'
   | 'get_device_context'
   | 'register_device_key'
+  | 'approve_device'
 
 export type DeviceAuthorizationProfile = Readonly<{
   discriminator: DeviceAuthorizationOperation
-  schemaVersion: typeof SCHEMA_VERSION
+  schemaVersion: typeof SCHEMA_VERSION | typeof REGISTER_DEVICE_KEY_SCHEMA_VERSION
   method: 'GET' | 'POST'
   canonicalPath: string
 }>
@@ -84,6 +88,12 @@ export type DeviceAuthorizationRequest = Readonly<{
   operation: DeviceAuthorizationOperation
   /** Exact bytes that will be hashed and sent. Empty array for a bodyless call. */
   bodyBytes: Uint8Array
+  /**
+   * Required for `approve_device`, and refused for every other operation:
+   * the code secret and the code the user typed, which native checks against
+   * `bodyBytes` before it shows the biometric prompt.
+   */
+  approval?: DeviceApprovalCheck
 }>
 
 /**
@@ -127,6 +137,13 @@ export function deviceAuthorizationProfile(
         method: 'POST',
         canonicalPath: '/v1/accounts/withdrawals',
       }
+    case 'contract_execution':
+      return {
+        discriminator: 'contract_execution',
+        schemaVersion: SCHEMA_VERSION,
+        method: 'POST',
+        canonicalPath: '/v1/accounts/contractExecutions',
+      }
     case 'complete_social_login':
       return {
         discriminator: 'complete_social_login',
@@ -144,9 +161,16 @@ export function deviceAuthorizationProfile(
     case 'register_device_key':
       return {
         discriminator: 'register_device_key',
+        schemaVersion: REGISTER_DEVICE_KEY_SCHEMA_VERSION,
+        method: 'POST',
+        canonicalPath: '/v1/accounts/auth/keys',
+      }
+    case 'approve_device':
+      return {
+        discriminator: 'approve_device',
         schemaVersion: SCHEMA_VERSION,
         method: 'POST',
-        canonicalPath: '/v1/accounts/auth/deviceKeyRegistration',
+        canonicalPath: '/v1/accounts/auth/deviceApprovals',
       }
     default: {
       const exhaustive: never = operation
@@ -178,6 +202,9 @@ export async function authorizeExactRequest(
   if (!isUuid(request.authKeyId)) {
     throw contractViolation('authKeyId must be a UUID')
   }
+  if ((request.operation === 'approve_device') !== (request.approval !== undefined)) {
+    throw contractViolation('approve_device, and only approve_device, is signed with an approval')
+  }
 
   const profile = deviceAuthorizationProfile(request.operation)
   const idempotencyKey = idempotencyKeyFromExactBody(request.bodyBytes)
@@ -201,7 +228,7 @@ export async function authorizeExactRequest(
   })
 
   const signingInput = toBase64Url(utf8Json(protectedHeader)) + '.' + toBase64Url(utf8Json(payload))
-  const signature = await signSigningInput(request.authKey, signingInput)
+  const signature = await signSigningInput(request, signingInput)
   return signingInput + '.' + toBase64Url(signature)
 }
 
@@ -241,10 +268,24 @@ function payloadClaims(args: {
   }
 }
 
-async function signSigningInput(authKey: OwnerAuthKey, signingInput: string): Promise<Uint8Array> {
+async function signSigningInput(
+  request: DeviceAuthorizationRequest,
+  signingInput: string,
+): Promise<Uint8Array> {
+  const { authKey, approval, bodyBytes } = request
+  const message = new TextEncoder().encode(signingInput)
   let signature: Uint8Array
   try {
-    signature = await authKey.signExactBytes(new TextEncoder().encode(signingInput))
+    if (approval === undefined) {
+      signature = await authKey.signExactBytes(message)
+    } else {
+      // A separate native call: it checks the typed code against the body
+      // and code secret, and shows that code in the biometric prompt.
+      if (authKey.signDeviceApproval === undefined) {
+        throw contractViolation('this SecureKeyStore cannot sign a device approval')
+      }
+      signature = await authKey.signDeviceApproval(message, { ...approval, requestBody: bodyBytes })
+    }
   } catch (err) {
     throw mapNativeError(err)
   }
@@ -299,4 +340,26 @@ export function idempotencyKeyFromExactBody(bodyBytes: Uint8Array): string | und
 
 function utf8Json(value: object): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(value))
+}
+
+/**
+ * Decode the protected header (`0`) or payload (`1`) of a compact JWS this SDK
+ * signed, or `null` if it is not readable JSON. Reading, not verification: the
+ * signature is DAA's to check.
+ */
+export function jwsSegmentJson(compact: string, index: 0 | 1): Record<string, unknown> | null {
+  const segments = compact.split('.')
+  if (segments.length !== 3) {
+    return null
+  }
+  try {
+    const value: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(fromBase64Url(segments[index] ?? '')),
+    )
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
 }

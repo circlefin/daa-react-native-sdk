@@ -30,14 +30,16 @@ function requiredUuidField(payload: Record<string, unknown>, name: string): stri
 }
 
 /**
- * Decode the wire `DeviceContext`: the shape Device Registration
- * Complete's `context` carries and `get_device_context`
- * (`GET /v1/accounts/auth/context`, `DaaUserClient.refreshContext`) returns.
+ * Decode the wire `DeviceContext`: the shape `get_device_context`
+ * (`GET /v1/accounts/auth/context`, `DaaUserClient.refreshContext`) returns,
+ * and the shape Device Registration Complete's `KeyCredential` is renamed to
+ * (`wire/deviceRegistrationResultPayload.ts`).
  *
- * One decoder for both, rather than two copies: they are the same
- * `DeviceContext` response type, so a divergence between "the shape Complete
- * returns" and "the shape refresh returns" would be a service defect, not
- * something two independent decoders should each get to interpret.
+ * One decoder for both, rather than two copies: DAA builds the
+ * `KeyCredential` from the same `DeviceContext`, so a divergence between "the
+ * shape Complete returns" and "the shape refresh returns" would be a service
+ * defect, not something two independent decoders should each get to
+ * interpret.
  *
  * `DeviceContext.resolvedAt` is one of the timestamps the service sends in its
  * default number form, the same as `PreparedSocialLogin.expiresAt`, so the

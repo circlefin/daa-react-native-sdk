@@ -186,6 +186,9 @@ export class AccountsClient {
    *   sent — for a rejected or replayed authorization (including a key that is
    *   no longer active: DAA has no revoked-credential code, so this never
    *   throws `device_revoked`), and for a response the SDK cannot read;
+   *   `clock_skew` when DAA refused the authorization because the device clock
+   *   was more than 60 seconds off: correct the device time, then send the same
+   *   request again;
    *   `detail.kind === 'api'` for a status other than the documented `201`; and
    *   `detail.kind === 'transport'` if the consumer's transport throws, with the
    *   thrown value as `err.cause` and the request's `idempotencyKey` on the

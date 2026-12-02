@@ -23,20 +23,64 @@
 // `device_revoked` and `owner_binding_invalid` are reserved: DAA returns no
 // code that produces them, so the SDK never throws them. They stay in the type
 // so that a later DAA code does not change the public type.
+//
+// `clock_skew` is a local classification, not a DAA code. It is not a
+// credential problem and not a reason for an application to fall back to social
+// login or delete its AuthKey: see `clockSkew` below.
+//
+// `user_cancelled` is a local classification, not a DAA code. It is not a
+// credential problem: an application keeps its AuthKey and does not start a
+// login on its own. See `userCancelled` below.
+//
+// The four `device_*` registration kinds are DAA codes that Device Registration
+// Complete returns when a new device joins an account that already has one.
+// Each is a different state with a different next step for the app, so each
+// gets its own kind rather than `api`. See `deviceRegistrationFailure` below.
+//
+// `registration_not_saved` is a local classification, not a DAA code: DAA
+// registered the device, and only saving that on this device failed. See
+// `registrationNotSaved` below.
+//
+// `matching_code_unavailable` is a local classification, not a DAA code: see
+// `matchingCodeUnavailable` below.
+//
+// The four kinds `DaaUserClient.approveDevice` adds are for the device that
+// approves a new one. `matching_code_mismatch` and `device_approval_not_ready`
+// are local classifications; `device_approval_invalid` and
+// `device_approval_busy` are DAA codes. See `deviceApprovalFailure` below.
+//
+// `device_pending` is DAA's `DEVICE_PENDING` on a signed request: the signing
+// key is approved but in its cool-down, or still waiting for approval. See
+// `devicePending` below.
 
 export type DaaSdkError =
   | { kind: 'transport'; retryable: boolean; idempotencyKey?: string }
   | { kind: 'api'; httpStatus: number; daaStatusCode?: string | number; retryable: boolean }
   | { kind: 'local_user_authentication_required' }
+  | { kind: 'device_lock_not_set' }
+  | { kind: 'device_not_supported' }
+  | { kind: 'key_invalidated' }
   | { kind: 'login_request_expired' }
   | { kind: 'owner_grant_invalid' }
   | { kind: 'owner_grant_expired' }
-  | { kind: 'prepare_receipt_invalid' }
   | { kind: 'owner_binding_invalid' }
   | { kind: 'device_not_initialized' }
   | { kind: 'device_revoked' }
   | { kind: 'idempotency_conflict'; idempotencyKey: string; correlationId?: string }
   | { kind: 'contract_violation'; correlationId?: string }
+  | { kind: 'clock_skew'; correlationId?: string }
+  | { kind: 'user_cancelled' }
+  | { kind: 'device_registration_limit'; retryAfterSeconds?: number; correlationId?: string }
+  | { kind: 'device_denied'; correlationId?: string }
+  | { kind: 'device_approval_conflict'; correlationId?: string }
+  | { kind: 'device_approval_unavailable'; correlationId?: string }
+  | { kind: 'registration_not_saved' }
+  | { kind: 'matching_code_unavailable' }
+  | { kind: 'matching_code_mismatch' }
+  | { kind: 'device_approval_not_ready' }
+  | { kind: 'device_approval_invalid'; correlationId?: string }
+  | { kind: 'device_approval_busy'; correlationId?: string }
+  | { kind: 'device_pending'; correlationId?: string }
 
 /**
  * An Error carrying a structured `DaaSdkError`. The SDK throws this so callers
@@ -209,54 +253,6 @@ export function loginRequestExpired(correlationId: string | null): DaaError {
 }
 
 /**
- * The Prepare receipt could not be verified: it is missing where one is
- * required, malformed, signed by no pinned key, bound to values other than this
- * attempt's, outside its validity window, or the platform verifier is missing
- * or failed.
- *
- * On the login path this is raised only when a trust anchor is pinned for the
- * environment: the SDK then verifies the receipt and fails closed on any
- * mismatch, and nothing from that Prepare response reaches the application.
- * With no anchor pinned, the receipt is ignored. Not retryable in place: the
- * caller's recovery is a new `prepareSocialLogin`, which sends a fresh
- * challenge and flow key. A failure that persists across fresh attempts points
- * at the relay or at trust material that does not match the service's signer,
- * not at the user.
- *
- * The receipt is unverified server-supplied text and never goes into the
- * message; `message` here is one of the SDK's own literals.
- */
-export function prepareReceiptInvalid(message: string, cause: unknown = undefined): DaaError {
-  return new DaaError({ kind: 'prepare_receipt_invalid' }, `DAA: ${message}`, cause)
-}
-
-/**
- * The same error with the response's `X-Request-Id` named in its message.
- *
- * For a check that runs on a decoded response without seeing the response
- * itself — the Prepare receipt's verification has many throw sites and none of
- * them holds the headers — so the caller that does hold the response adds the
- * id once. The detail, the cause, and the stack of the check that threw are
- * unchanged.
- */
-export function withRequestId(err: DaaError, correlationId: string | null): DaaError {
-  if (correlationId === null) {
-    return err
-  }
-  const correlated = new DaaError(
-    err.detail,
-    `${err.message}${requestIdSuffix(correlationId)}`,
-    err.cause,
-  )
-  if (err.stack !== undefined) {
-    // Keep the frame that names which receipt check failed, with the new message.
-    // A function replacer, so a `$` in the server's id is not a replace pattern.
-    correlated.stack = err.stack.replace(err.message, () => correlated.message)
-  }
-  return correlated
-}
-
-/**
  * An idempotency key was reused with different request bytes: a `409` with
  * `IDEMPOTENCY_KEY_REUSED` (`420034`). Another `409` is not this error.
  *
@@ -283,20 +279,255 @@ export function idempotencyConflict(
 }
 
 /**
+ * DAA refused a registered-device authorization as invalid
+ * (`DEVICE_AUTHORIZATION_INVALID`), and the authorization's own `iat`/`exp`
+ * fail DAA's 60-second freshness rule against the response's HTTP `Date`.
+ *
+ * The device clock was wrong when the authorization was signed, so the
+ * recovery is to correct the device time and send a newly signed request — not
+ * to treat the AuthKey as rejected. A prepared contract execution cannot be
+ * re-signed: `submit` resends the authorization made at `prepare`, so correcting
+ * the clock does not help it; prepare a new execution instead, as for an expired
+ * authorization (see `ContractExecutionsClient.submit`). `Date` is not signed,
+ * so it is used only to choose this classification; its value is not carried on
+ * the error.
+ */
+export function clockSkew(correlationId: string | null): DaaError {
+  const detail: DaaSdkError =
+    correlationId === null ? { kind: 'clock_skew' } : { kind: 'clock_skew', correlationId }
+  const suffix = correlationId === null ? '' : ` (requestId=${messageSafe(correlationId)})`
+  return new DaaError(
+    detail,
+    `DAA: the device authorization was rejected and the device clock differs from the service clock${suffix}`,
+  )
+}
+
+/**
+ * The user dismissed the device's user-authentication prompt (biometrics or
+ * device credential) for an AuthKey operation.
+ *
+ * Deliberate user intent, not a credential problem: the AuthKey is untouched
+ * and nothing was sent. The caller keeps the key and lets the user try again
+ * when they choose. For a signed request, that means sending it again. For
+ * Device Registration Complete the pending registration is used up, so trying
+ * again means a new login started by the user. That login reuses the same
+ * AuthKey.
+ */
+export function userCancelled(cause: unknown = undefined): DaaError {
+  return new DaaError({ kind: 'user_cancelled' }, 'DAA: the user cancelled authentication', cause)
+}
+
+/**
+ * DAA refused a signed request because the signing key can't sign yet
+ * (`DEVICE_PENDING`, `420118`, `409`): it was approved from another device and
+ * is in the account's cool-down until its `readyAt`, or it is still waiting
+ * for approval. `restore`, `refreshContext` and every signed write report it.
+ * Nothing changed on DAA and the key stays valid: keep it, wait (follow
+ * `watchDeviceStatus` until `active`), then call `restore` again. Never
+ * `forgetLocalKey` or start a new login for it.
+ */
+export function devicePending(correlationId: string | null = null): DaaError {
+  return new DaaError(
+    correlationId === null ? { kind: 'device_pending' } : { kind: 'device_pending', correlationId },
+    `DAA: this device can't sign yet; wait until it is active${requestIdSuffix(correlationId)}`,
+  )
+}
+
+/**
+ * This device can't show the matching code for its add-a-device request: DAA
+ * returned the request with a `codeSeal` that this device's code secret
+ * doesn't open. The request was sealed with a secret this SDK no longer holds
+ * (the app restarted while it was waiting, or a registration that timed out
+ * reached DAA late). A code shown now could never match, so
+ * `PendingDeviceApproval.getMatchingCode()` and `sendCodeSecret()` throw this
+ * instead, and nothing is sent. Tell the user to wait until the request's
+ * `expiresAt` and sign in again: that opens a new request this device can show
+ * the code for.
+ */
+export function matchingCodeUnavailable(): DaaError {
+  return new DaaError(
+    { kind: 'matching_code_unavailable' },
+    "DAA: this device can't show the matching code for this request; sign in again after it expires",
+  )
+}
+
+/**
+ * Device Registration Complete succeeded, and DAA has this device's AuthKey
+ * `ACTIVE` (or `PENDING_ACTIVATION`), but saving the `authKeyId` and
+ * `ownerBindingId` it returned on this device failed (for example a Keychain or
+ * Keystore write error). Until they are saved, session restore can't find the key, and a new login with it fails with
+ * DAA's `AUTH_KEY_BINDING_CONFLICT`. Call `complete()` on the same
+ * `PendingDeviceRegistration` again: it sends nothing and retries only the save.
+ * The native error is on `cause`, never in the message. A save that fails
+ * because the key is gone (`key_invalidated`, `device_not_initialized`) throws
+ * that kind instead: retrying could never succeed.
+ */
+export function registrationNotSaved(cause: unknown): DaaError {
+  return new DaaError(
+    { kind: 'registration_not_saved' },
+    'DAA: the device is registered, but saving its registration on this device failed; call complete() again',
+    cause,
+  )
+}
+
+/**
+ * The add-a-device states Device Registration Complete can refuse with, by the
+ * DAA code it sends. What the app does next differs for each:
+ *
+ * - `device_registration_limit` (`DEVICE_REGISTRATION_LIMIT`, `420109`, `429`):
+ *   the account had 5 add-a-device requests in the last 10 minutes. Wait
+ *   `retryAfterSeconds` (from `Retry-After`, when the response has a whole
+ *   number of seconds there) and sign in again.
+ * - `device_denied` (`DEVICE_DENIED`, `420111`, `403`): the user declined this
+ *   key with Not me on another device, so this key can't ask again.
+ * - `device_approval_conflict` (`DEVICE_APPROVAL_CONFLICT`, `420112`, `409`):
+ *   another new device was already waiting, so DAA cancelled both requests.
+ *   Both devices must sign in again.
+ * - `device_approval_unavailable` (`DEVICE_APPROVAL_UNAVAILABLE`, `420113`,
+ *   `409`): the account has no active device that could approve this one. If a
+ *   device is in its cool-down, signing in again after it ends works;
+ *   otherwise the user must recover the account.
+ *
+ * In every case this `PendingDeviceRegistration` is used up: trying again
+ * needs a new login.
+ * `correlationId`, the response's `X-Request-Id`, goes on the detail and in
+ * the message, as on `contract_violation`.
+ */
+export function deviceRegistrationFailure(
+  kind:
+    | 'device_registration_limit'
+    | 'device_denied'
+    | 'device_approval_conflict'
+    | 'device_approval_unavailable',
+  correlationId: string | null,
+  retryAfterSeconds: number | null = null,
+): DaaError {
+  const correlation = correlationId === null ? {} : { correlationId }
+  const detail: DaaSdkError =
+    kind === 'device_registration_limit'
+      ? { kind, ...(retryAfterSeconds === null ? {} : { retryAfterSeconds }), ...correlation }
+      : { kind, ...correlation }
+  return new DaaError(
+    detail,
+    `DAA: ${DEVICE_REGISTRATION_MESSAGES[kind]}${requestIdSuffix(correlationId)}`,
+  )
+}
+
+const DEVICE_REGISTRATION_MESSAGES = Object.freeze({
+  device_registration_limit: 'too many add-a-device requests on this account recently',
+  device_denied: 'this device was declined on this account',
+  device_approval_conflict:
+    'another device was waiting for approval, so both requests were cancelled',
+  device_approval_unavailable: 'this account has no active device that can approve a new device',
+})
+
+/**
+ * Why `DaaUserClient.approveDevice` refused, and what the app does next:
+ *
+ * - `matching_code_mismatch` (local): the code the user typed is not the one
+ *   the new device shows. Nothing was signed or sent, and no biometric prompt
+ *   was shown. Let the user type it again.
+ * - `device_approval_not_ready` (local): the new device has not sent its code
+ *   secret yet, so the code can't be checked. Nothing was signed or sent.
+ *   Try again in a few seconds.
+ * - `device_approval_invalid` (`DEVICE_APPROVAL_INVALID`, `420117`, `409`, or
+ *   the request is no longer in the device list): the request is not waiting
+ *   any more. It expired, was decided on another device, or was cancelled.
+ *   Don't retry; the new device signs in again if the user still wants it.
+ * - `device_approval_busy` (`DEVICE_APPROVAL_BUSY`, `420120`, `409`): the
+ *   account changed while DAA was approving. Call `approveDevice` again; it
+ *   signs the same approval body again, so the user sees the biometric prompt again.
+ *
+ * `correlationId`, the response's `X-Request-Id`, goes on the two DAA kinds'
+ * detail and in the message, as on `contract_violation`.
+ */
+export function deviceApprovalFailure(
+  kind:
+    | 'matching_code_mismatch'
+    | 'device_approval_not_ready'
+    | 'device_approval_invalid'
+    | 'device_approval_busy',
+  correlationId: string | null = null,
+  cause: unknown = undefined,
+): DaaError {
+  const detail: DaaSdkError =
+    kind === 'device_approval_invalid' || kind === 'device_approval_busy'
+      ? { kind, ...(correlationId === null ? {} : { correlationId }) }
+      : { kind }
+  return new DaaError(
+    detail,
+    `DAA: ${DEVICE_APPROVAL_MESSAGES[kind]}${requestIdSuffix(correlationId)}`,
+    cause,
+  )
+}
+
+const DEVICE_APPROVAL_MESSAGES = Object.freeze({
+  matching_code_mismatch: 'the typed code is not the code the new device shows',
+  device_approval_not_ready: 'the new device has not sent its code secret yet',
+  device_approval_invalid: 'the device request is no longer waiting for approval',
+  device_approval_busy: 'the account changed while approving; approve again',
+})
+
+// The codes the native secure-key modules send. iOS async functions reject
+// without a code and Expo prefixes the message ("Calling the '…' function has
+// failed\n→ Caused by: …"), so the iOS module also starts each message with
+// its code in brackets. Same rule as `mapNativeScaError`: a known `code` wins;
+// otherwise the tag at the start of the innermost cause; otherwise none. The
+// message is read only for that tag and never reaches `.message`.
+const NATIVE_SECURE_KEY_CODES: ReadonlySet<string> = new Set([
+  'USER_CANCELLED',
+  'USER_AUTH_REQUIRED',
+  'NOT_INITIALIZED',
+  'DEVICE_LOCK_NOT_SET',
+  'DEVICE_NOT_SUPPORTED',
+  'KEY_INVALIDATED',
+  'MATCHING_CODE_MISMATCH',
+])
+const CAUSE_SEPARATOR = '→ Caused by: '
+const CODE_TAG = /^\[([A-Z_]+)\]/
+
+function nativeSecureKeyCode(err: unknown): string | undefined {
+  const fields = err as { code?: unknown; message?: unknown } | null | undefined
+  const code = fields?.code
+  if (typeof code === 'string' && NATIVE_SECURE_KEY_CODES.has(code)) {
+    return code
+  }
+  const message = fields?.message
+  if (typeof message !== 'string') {
+    return undefined
+  }
+  const at = message.lastIndexOf(CAUSE_SEPARATOR)
+  const innermost = at < 0 ? message : message.slice(at + CAUSE_SEPARATOR.length)
+  const tag = CODE_TAG.exec(innermost)?.[1]
+  return tag !== undefined && NATIVE_SECURE_KEY_CODES.has(tag) ? tag : undefined
+}
+
+/**
  * Map an error thrown by the native secure-key module onto `DaaSdkError`. The
  * raw native message is never propagated into `.message` — it can contain
  * keystore/enclave internals that must not reach host-app logs — but is retained
  * as `.cause` for deliberate inspection.
  *
  * An already-structured `DaaError` passes through unchanged. Otherwise a stable
- * `code` on the native error maps the known custody states; anything else
- * collapses to `contract_violation`.
+ * native code (the error's `code`, or on iOS the `[CODE]` tag on the innermost
+ * cause) maps the known custody states; anything else collapses to
+ * `contract_violation`.
  */
 export function mapNativeError(err: unknown): DaaError {
   if (err instanceof DaaError) {
     return err
   }
-  const code = (err as { code?: unknown } | null | undefined)?.code
+  const code = nativeSecureKeyCode(err)
+  if (code === 'USER_CANCELLED') {
+    // Checked ahead of USER_AUTH_REQUIRED on purpose: a dismissed prompt is the
+    // user's choice, not a failed or unavailable authentication.
+    return userCancelled(err)
+  }
+  if (code === 'MATCHING_CODE_MISMATCH') {
+    // Native's own typed-code check, before its biometric prompt.
+    // `approveDevice` checks first, so this is reached only if the two disagree.
+    return deviceApprovalFailure('matching_code_mismatch', null, err)
+  }
   if (code === 'USER_AUTH_REQUIRED') {
     return new DaaError(
       { kind: 'local_user_authentication_required' },
@@ -308,6 +539,32 @@ export function mapNativeError(err: unknown): DaaError {
     return new DaaError(
       { kind: 'device_not_initialized' },
       'DAA: secure key is not initialized',
+      err,
+    )
+  }
+  // The next three are device states the user can't fix by trying the prompt
+  // again, so each gets its own kind rather than
+  // `local_user_authentication_required` ("try again") or `contract_violation`.
+  // On Android `device_not_supported` can also be a temporary hardware or
+  // keystore failure; docs/native-secure-key.md says how apps should treat it.
+  if (code === 'DEVICE_LOCK_NOT_SET') {
+    return new DaaError(
+      { kind: 'device_lock_not_set' },
+      'DAA: the device has no screen lock or biometric set up',
+      err,
+    )
+  }
+  if (code === 'DEVICE_NOT_SUPPORTED') {
+    return new DaaError(
+      { kind: 'device_not_supported' },
+      'DAA: secure hardware is unavailable for this operation',
+      err,
+    )
+  }
+  if (code === 'KEY_INVALIDATED') {
+    return new DaaError(
+      { kind: 'key_invalidated' },
+      'DAA: the device key was invalidated and cannot be recovered',
       err,
     )
   }

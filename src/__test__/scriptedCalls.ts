@@ -79,7 +79,7 @@ function ok(status: number, payload: string): DaaHttpResponse {
 export type Responder = (request: DaaHttpRequest) => DaaHttpResponse
 
 /** Records every request; the scripted step answers with the responder. */
-export class ScriptedTransport implements DaaTransport {
+class ScriptedTransport implements DaaTransport {
   readonly sent: DaaHttpRequest[] = []
 
   constructor(

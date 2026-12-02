@@ -34,6 +34,18 @@ import type { AuthKeyResolution } from './SecureKey'
 // The bridge-side name for the public `AuthKeyResolution`.
 export type NativeAuthKeyResolution = AuthKeyResolution
 
+/**
+ * The registration record native keeps beside a registered key, as the bridge
+ * returns it from {@link NativeSecureKeyBridge.resolveExisting}. Untrusted at
+ * runtime until `NativeSecureKeyStore` has validated it.
+ */
+export type NativeRegisteredAuthKey = Readonly<{
+  /** Server-assigned AuthKey id (UUID), exactly as acknowledged. */
+  authKeyId: string
+  /** Server-assigned Owner binding id (UUID), exactly as acknowledged. */
+  ownerBindingId: string
+}>
+
 export interface NativeSecureKeyBridge {
   /**
    * Ensure a non-exportable P-256 key exists for `alias`, creating it only when
@@ -52,11 +64,31 @@ export interface NativeSecureKeyBridge {
   publicKeySpkiBase64Url(alias: string): Promise<string>
 
   /**
-   * Persist that Circle registered the public key for `alias`. Idempotent —
-   * native no-ops when the key is already acknowledged. After it succeeds,
-   * later `resolveOrCreate` calls return `'existing'`.
+   * Persist that Circle registered the public key for `alias` under
+   * `authKeyId` and `ownerBindingId`. Always upserts the stored identifiers,
+   * even when the key is already acknowledged, so a re-registration that
+   * assigns new identifiers replaces the old ones. After it succeeds, later
+   * `resolveOrCreate` calls return `'existing'` and `resolveExisting` returns
+   * these identifiers.
    */
-  acknowledgeRegistration(alias: string): Promise<void>
+  acknowledgeRegistration(alias: string, authKeyId: string, ownerBindingId: string): Promise<void>
+
+  /**
+   * Read the registration record for `alias` without creating a key and
+   * without a user-authentication prompt.
+   *
+   * Returns `null` when no key exists or the key has no recorded identifiers.
+   * A non-null result counts as native's explicit resolution of the key, so
+   * `publicKeySpkiBase64Url` and `sign` work afterwards without
+   * `resolveOrCreate`.
+   */
+  resolveExisting(alias: string): Promise<NativeRegisteredAuthKey | null>
+
+  /**
+   * Delete the key for `alias` and its local metadata. Local only — it does not
+   * revoke the key with Circle. Idempotent: succeeds when no key exists.
+   */
+  forgetLocalKey(alias: string): Promise<void>
 
   // The RFC 7638 thumbprint is derived in TypeScript from the SPKI above (see
   // crypto/jwkThumbprint), so the native module does not implement it — one
@@ -106,4 +138,52 @@ export interface NativeSecureKeyBridge {
    * @returns unpadded Base64URL of the 64-byte JOSE `R || S` signature.
    */
   signRegistrationDeviceAuthorization(alias: string, messageBase64Url: string): Promise<string>
+
+  /**
+   * ES256 signature over the exact `approve_device` signing input.
+   *
+   * Production `resolveNativeBridge()` sends it to Expo `signDeviceApproval`
+   * (native `DaaDeviceAuthorizationSigningInput` approval initializer on iOS,
+   * `forDeviceApproval` on Android), which checks the body, the code secret
+   * and the typed code before any biometric prompt, and shows the code in it.
+   * A wrong code rejects with `MATCHING_CODE_MISMATCH`.
+   *
+   * Optional so an injected stand-in written before device approval still
+   * type-checks; `NativeSecureKeyStore` fails closed without it.
+   *
+   * @param messageBase64Url unpadded Base64URL of the exact signing input.
+   * @param requestBodyBase64Url unpadded Base64URL of the exact approval body.
+   * @param codeSecretBase64Url unpadded Base64URL of the 32-byte code secret.
+   * @param enteredCode the code the user typed.
+   * @returns unpadded Base64URL of the 64-byte JOSE `R || S` signature.
+   */
+  signDeviceApproval?(
+    alias: string,
+    messageBase64Url: string,
+    requestBodyBase64Url: string,
+    codeSecretBase64Url: string,
+    enteredCode: string,
+  ): Promise<string>
+
+  /**
+   * Native `DaaSecureKey.codeSecret()`: the key's stored add-a-device code
+   * secret, created on first use, kept across restarts. Needs the key
+   * resolved (`resolveOrCreate`, or a non-null `resolveExisting`). Never
+   * prompts.
+   *
+   * Optional so an injected stand-in written before it still type-checks;
+   * `NativeSecureKeyStore` fails closed without it.
+   *
+   * @returns unpadded Base64URL of the 32-byte secret.
+   */
+  codeSecret?(alias: string): Promise<string>
+
+  /**
+   * Native `DaaSecureKey.deleteCodeSecret(_:)`: deletes the stored code
+   * secret only when it equals the given bytes. Succeeds when nothing
+   * matches or no key exists. Never prompts and never mints anything.
+   *
+   * @param secretBase64Url unpadded Base64URL of the 32-byte secret.
+   */
+  deleteCodeSecret?(alias: string, secretBase64Url: string): Promise<void>
 }
